@@ -29,6 +29,14 @@ CREATE TABLE IF NOT EXISTS wifi (      -- signal strength (dBm), one row per dev
   lo INTEGER NOT NULL, hi INTEGER NOT NULL, band TEXT,
   PRIMARY KEY (mac, t)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS items (     -- things that aren't on the network. AUTOINCREMENT: a printed label's number is never reused
+  id INTEGER PRIMARY KEY AUTOINCREMENT, created REAL NOT NULL, data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS files (     -- receipts and photos; the files themselves are in the data folder
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL,
+  size INTEGER NOT NULL, path TEXT NOT NULL, added REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS files_ref ON files (ref);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 """
 
@@ -44,6 +52,7 @@ def _marks(values: list[str]) -> str:
 class Store:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.folder = path.parent
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.lock = threading.Lock()
@@ -84,6 +93,54 @@ class Store:
         return [dict(r) for r in self.db.execute(
             "SELECT ip, MIN(first_seen) AS first_seen, MAX(last_seen) AS last_seen FROM ips "
             f"WHERE mac IN ({_marks(macs)}) GROUP BY ip ORDER BY 3 DESC LIMIT 20", macs)]
+
+    # belongings
+    @staticmethod
+    def _item(r: sqlite3.Row) -> dict:
+        return {**json.loads(r["data"]), "id": r["id"], "created": r["created"]}
+
+    def items(self) -> list[dict]:
+        return [self._item(r) for r in self.db.execute("SELECT * FROM items ORDER BY id")]
+
+    def item(self, item_id: int) -> dict | None:
+        r = self.db.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
+        return self._item(r) if r else None
+
+    def save_item(self, it: dict) -> dict:
+        data = json.dumps({k: v for k, v in it.items() if k not in ("id", "created")})
+        with self.lock, self.db:
+            if "id" in it:
+                self.db.execute("UPDATE items SET data=? WHERE id=?", (data, it["id"]))
+                return it
+            ts = time.time()
+            cur = self.db.execute("INSERT INTO items (created, data) VALUES (?,?)", (ts, data))
+        return {**it, "id": cur.lastrowid, "created": ts}
+
+    def delete_item(self, item_id: int) -> None:
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM items WHERE id=?", (item_id,))
+
+    def files(self, ref: str | None = None) -> list[dict]:
+        where, args = (" WHERE ref=?", (ref,)) if ref is not None else ("", ())
+        return [dict(r) for r in self.db.execute(f"SELECT * FROM files{where} ORDER BY id", args)]
+
+    def file(self, file_id: int) -> dict | None:
+        r = self.db.execute("SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
+        return dict(r) if r else None
+
+    def add_file(self, ref: str, name: str, kind: str, size: int, path: str, ts: float) -> dict:
+        with self.lock, self.db:
+            cur = self.db.execute("INSERT INTO files (ref, name, type, size, path, added) VALUES (?,?,?,?,?,?)",
+                                  (ref, name, kind, size, path, ts))
+        return {"id": cur.lastrowid, "ref": ref, "name": name, "type": kind, "size": size, "path": path, "added": ts}
+
+    def delete_file(self, file_id: int) -> None:
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM files WHERE id=?", (file_id,))
+
+    def move_files(self, old: str, new: str) -> None:
+        with self.lock, self.db:
+            self.db.execute("UPDATE files SET ref=? WHERE ref=?", (new, old))
 
     # Wi-Fi signal history
     def add_signals(self, rows: list[tuple[str, int, str | None]], ts: float) -> None:

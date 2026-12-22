@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from urllib.parse import urlsplit
 
+from .belongings import CURRENCIES
+
 # whole numbers (seconds): lowest and highest value allowed
 NUMBERS = {"scan_seconds": (60, 3600), "clients_seconds": (30, 900), "offline_after": (120, 7200)}
 SWITCHES = ("mdns", "ssdp", "netbios", "port_probe", "alert_new", "alert_watch")
@@ -36,6 +38,10 @@ def clean(changes: dict) -> dict:
         elif k in SWITCHES:
             if not isinstance(v, bool):
                 raise ValueError(f"{k} must be on or off.")
+            out[k] = v
+        elif k == "currency":
+            if v not in CURRENCIES:
+                raise ValueError("Unknown currency.")
             out[k] = v
         elif k == "alert_webhook":
             out[k] = web_url(v)

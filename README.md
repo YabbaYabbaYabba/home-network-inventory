@@ -20,9 +20,9 @@ A small Docker app for the NAS that keeps an inventory of everything on the home
 | --- | --- |
 | <img src="docs/wifi.png" width="420"> | <img src="docs/map.png" width="420"> |
 
-| Phone |
-| --- |
-| <img src="docs/phone.png" width="200"> |
+| Items | Phone |
+| --- | --- |
+| <img src="docs/items.png" width="420"> | <img src="docs/phone.png" width="200"> |
 
 *(Screenshots use demo data from the fake router in `tests/`.)*
 
@@ -130,6 +130,16 @@ Port 8089 is used directly on the NAS, so pick another with `PORT=` if 8089 is t
 
 Scan and alert settings changed in the page are kept in the database and win over `.env`. **Back to the .env settings** undoes them. Anyone who can open the page can change them, so set `APP_PASSWORD` if you share your network.
 
+## Items: purchases, receipts and labels
+
+- **Items** lists what you own: things that aren't on the network, such as a washing machine or a bike, and any device you add purchase details to. It shows what you paid in total, warranties ending in the next 60 days, and what has no receipt. Home mentions a warranty in its last 30 days.
+- **Purchase details** are maker, model, serial number, shop, price, date and warranty. For a device they are in its panel, under *Purchase, warranty and receipts*.
+- **Receipts, photos and manuals** can be JPEG, PNG, WebP or PDF, up to 12 MB each and 20 for each thing. Large photos are made smaller in the browser first, which also removes the place where they were taken.
+- **Print labels** makes QR codes to stick on things. Scanning one on your home network opens that item. A code contains the address you are using when you print it, so print from the address you normally use, and give the NAS a fixed IP address.
+- **Export items to CSV** gives a list you can hand to an insurer. The receipts themselves are in the `files` folder inside the app's data folder, so back up the whole data folder, not only the database.
+
+Set `APP_PASSWORD` before adding receipts. Without it, anyone on your network can open them.
+
 ## Settings (`.env`)
 
 | Setting | Default | Meaning |
@@ -139,6 +149,7 @@ Scan and alert settings changed in the page are kept in the database and win ove
 | `ROUTER_CERT_SHA256` | – | Pin the router certificate (otherwise pinned on first use) |
 | `APP_PASSWORD` | – | If set, the page asks for this password (HTTP basic auth, any username) |
 | `ALERT_WEBHOOK_URL` | – | Where alerts are sent; can also be set in the page. Works with ntfy (`https://ntfy.sh/your-topic`), Slack, Discord and Home Assistant webhooks |
+| `CURRENCY` | `EUR` | Currency for prices; can also be set in the page |
 | `PORT` | `8089` | Web page port on the NAS |
 | `TZ` | `UTC` | Time zone for times in the app, e.g. `Europe/London` |
 | `SCAN` / `SCAN_SECONDS` | `1` / `120` | Network scan on/off and interval |

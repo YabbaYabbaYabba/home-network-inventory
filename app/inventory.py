@@ -13,6 +13,7 @@ import aiohttp
 
 from . import discovery, naming
 from .asus import AsusRouter, AuthError, CertChanged, LockedOut, RouterError, band_name, fmt_fp
+from .belongings import Belongings, clean_own, merge_own
 from .classify import GROUP_IDS, classify, model_text, wifi_only
 from .settings import clean, web_url
 from .store import Store
@@ -84,6 +85,7 @@ def display_name(d: dict) -> str:
 class Inventory:
     def __init__(self, store: Store, cfg: dict):
         self.store = store
+        self.things = Belongings(store, store.folder / "files")
         self.env = cfg  # from .env; what is changed in the page is kept in the database and wins
         self.saved: dict = json.loads(store.get_meta("settings") or "{}")
         self.cfg = {**cfg, **self.saved}
@@ -262,6 +264,8 @@ class Inventory:
 
     def update_device(self, mac: str, changes: dict) -> dict:
         d = self.devices[mac]
+        own = clean_own(changes["own"]) if "own" in changes else None  # checked first, so a mistake changes nothing
+        url = web_url(changes.get("url"))
         if "via" in changes:
             d["via"] = self._check_via(d, changes["via"])
         for k in ("owner", "room"):
@@ -279,8 +283,10 @@ class Inventory:
             d.pop("down", None)
             if d["watch"] and not d.get("online"):
                 d["down"] = d.get("last_seen") or time.time()  # already off: nothing to report until it's back
+        if "own" in changes:
+            d["own"] = merge_own(d.get("own"), own)
         if "url" in changes:
-            d["url"] = web_url(changes["url"]) or None
+            d["url"] = url or None
         if "label" in changes:
             d["label"] = (str(changes["label"] or "").strip()[:80]) or None
         if "group" in changes:
@@ -338,6 +344,8 @@ class Inventory:
             for k in ("ip", "conn", "mesh_parent", "online", "random_mac"):
                 d[k] = s.get(k)
         d["watch"] = bool(d.get("watch") or s.get("watch"))
+        d["own"] = {**(s.get("own") or {}), **(d.get("own") or {})}
+        self.store.move_files(src, dst)
         if d.get("online") or not d["watch"]:
             d.pop("down", None)
         for k in ("label", "owner", "room", "notes", "group_manual", "vendor", "url"):
@@ -370,7 +378,7 @@ class Inventory:
             raise ValueError("That address isn't part of this device.")
         s = d["merged"].pop(src)
         self.alias.pop(src, None)
-        s.update(mac=src, online=False, maybe_same=None)
+        s.update(mac=src, online=False, maybe_same=None, own=None)  # purchase details and receipts stay with dst
         s["last_seen"] = max(s.get("last_seen") or 0, (d.get("mac_seen") or {}).pop(src, 0))
         if s.get("via") not in self.devices or self.devices[s["via"]].get("via"):
             s["via"] = None
@@ -391,6 +399,7 @@ class Inventory:
             for m in self.macs_of(d):
                 self.alias.pop(m, None)
                 self.store.delete_device(m)
+            self.things.delete_files(mac)
             self._repoint(mac, None)
             self._event("forgot", mac, f"Removed {display_name(d)} from the inventory")
 

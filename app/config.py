@@ -50,6 +50,7 @@ CFG = {
     "alert_webhook": env("ALERT_WEBHOOK_URL"),
     "alert_new": True,    # these two are changed in the page
     "alert_watch": True,
+    "currency": env("CURRENCY", "EUR").upper(),
     "app_password": env("APP_PASSWORD"),
     "tz": env("TZ", "UTC"),
     "port": int(env("PORT", "8089")),

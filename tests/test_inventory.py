@@ -531,6 +531,118 @@ def test_wifi_history():
         assert s.signals(0, 900, [A]) == []
 
 
+PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 40
+
+
+def test_purchase_details():
+    from app.belongings import clean_own
+    with inventory() as start:
+        inv = start()
+        see(inv, C, "192.168.50.4", time.time(), "TV")
+        inv.update_device(C, {"own": {"price": 499.999, "bought": "2026-03-01", "serial": " AB  12 ", "shop": ""}})
+        assert start().devices[C]["own"] == {"price": 500.0, "bought": "2026-03-01", "serial": "AB 12"}
+        inv.update_device(C, {"own": {"price": None}})
+        assert inv.devices[C]["own"] == {"bought": "2026-03-01", "serial": "AB 12"}
+        refused(inv.update_device, C, {"owner": "Sam", "own": {"price": -1}})
+        assert not inv.devices[C]["owner"]               # refused as a whole
+    for bad in ({"price": "12"}, {"price": True}, {"price": float("nan")}, {"bought": "2026-02-30"}, {"x": 1}, "text"):
+        refused(clean_own, bad)
+
+
+def test_items_and_receipts():
+    with inventory() as start:
+        inv = start()
+        t = inv.things
+        refused(t.save_item, None, {"name": "  "})
+        refused(t.save_item, None, {"name": "Drill", "category": "nope"})
+        it = t.save_item(None, {"name": "Drill", "category": "tools", "own": {"price": 80}})
+        ref = f"item-{it['id']}"
+        t.save_item(ref, {"room": "Garage"})
+        again = start().things.item(ref)
+        assert again["room"] == "Garage" and again["own"] == {"price": 80.0} and again["category"] == "tools"
+        f = t.add_file(ref, "../../etc/pass<wd>.exe", PNG)
+        assert f["name"].endswith(".png") and not set(f["name"]) & set("/\\<>") and t.file_path(f).read_bytes() == PNG
+        assert t.file_path(f).parent == t.folder
+        for bad in (b"<html><script>", b"<svg onload=x>", b"MZ", b""):
+            refused(t.add_file, ref, "x.png", bad)
+        t.delete_item(ref)
+        assert t.item(ref) is None and not inv.store.files() and not list(t.folder.iterdir())
+        assert t.save_item(None, {"name": "Saw"})["id"] > it["id"]      # a printed label never points at something else
+
+
+def test_receipts_follow_a_merge():
+    with inventory() as start:
+        inv = start()
+        now = time.time()
+        see(inv, A, "192.168.50.2", now - 900, "Laptop")
+        see(inv, C, "192.168.50.4", now, "Laptop-LAN")
+        inv.update_device(A, {"own": {"serial": "S1"}})
+        inv.update_device(C, {"own": {"price": 900}})
+        f = inv.things.add_file(A, "receipt.png", PNG)
+        inv.merge(A, C)
+        assert inv.devices[C]["own"] == {"serial": "S1", "price": 900.0} and [x["id"] for x in inv.store.files(C)] == [f["id"]]
+        inv.split(C, A)
+        assert not inv.devices[A].get("own") and len(inv.store.files(C)) == 1    # counted once
+        inv.forget(C)
+        assert not inv.store.files() and not inv.things.file_path(f).exists()
+
+
+def test_belongings_over_http():
+    import aiohttp
+    from app import server
+
+    async def body(tmp):
+        old = dict(server.CFG)
+        server.CFG.update(data=Path(tmp), app_password="", router_password="x")
+        app = server.make_app()
+        inv = app["inv"]
+        see(inv, C, "192.168.50.4", time.time(), "=TV")
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        base = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+        h = {"X-Requested-With": "inventory"}
+        try:
+            async with aiohttp.ClientSession(base) as s:
+                async with s.post("/api/items", json={"name": "Sofa"}) as r:
+                    assert r.status == 403               # another site can't do this
+                async with s.post("/api/items", json={"name": "Sofa", "own": {"price": 1200}}, headers=h) as r:
+                    ref = (await r.json())["ref"]
+                async with s.post(f"/api/files/{ref}?name=caf%C3%A9.jpg", data=PNG, headers=h) as r:
+                    f = await r.json()
+                    assert f["name"] == "café.png" and "path" not in f
+                async with s.get(f"/api/file/{f['id']}") as r:
+                    assert await r.read() == PNG and r.headers["Content-Type"] == "image/png"
+                    assert r.headers["X-Content-Type-Options"] == "nosniff" and r.headers["Cache-Control"] == "no-store"
+                async with s.post(f"/api/files/{ref}?name=big", data=b"\xff\xd8\xff" + b"0" * (12 * 1024 * 1024), headers=h) as r:
+                    assert r.status == 413
+                async with s.post(f"/api/files/{C}?name=r", data=b"%PDF-1.4 x", headers=h) as r:
+                    assert r.status == 200
+                for path in ("/api/files/item-99", "/api/files/00:11:22:99:99:99"):
+                    async with s.post(path, data=PNG, headers=h) as r:
+                        assert r.status == 404
+                async with s.get("/api/state") as r:
+                    st = await r.json()
+                    assert st["items"][0]["name"] == "Sofa" and set(st["files"]) == {ref, C}
+                async with s.get(f"/api/qr/{ref}") as r:
+                    assert r.status == 200 and "<svg" in await r.text()
+                async with s.get("/api/items.csv") as r:
+                    text = await r.text()
+                    assert "Sofa,other" in text and "1200.00,EUR" in text and "'=TV" in text
+                async with s.post(f"/api/items/{ref}/delete", json={}, headers=h) as r:
+                    assert r.status == 200
+                async with s.get(f"/api/file/{f['id']}") as r:
+                    assert r.status == 404
+        finally:
+            await runner.cleanup()
+            inv.store.db.close()
+            server.CFG.clear()
+            server.CFG.update(old)
+    with tempfile.TemporaryDirectory() as tmp:
+        asyncio.run(body(tmp))
+
+
 def test_connected_through():
     with inventory() as start:
         inv = start()

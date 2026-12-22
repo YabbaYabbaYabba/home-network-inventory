@@ -14,11 +14,13 @@ import io
 import json
 import logging
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
+import segno
 from aiohttp import web
 
 from .asus import RouterError, fmt_fp
+from .belongings import CURRENCIES, MAX_FILE
 from .classify import GROUPS, GROUP_IDS
 from .config import BASE, CFG
 from .inventory import IMPORTANT, Inventory
@@ -76,11 +78,11 @@ def inv(request: web.Request) -> Inventory:
 
 
 EVENT_PAGE = 150
-EDITABLE = ("label", "group", "notes", "approved", "owner", "room", "via", "retired", "watch", "url")
+EDITABLE = ("label", "group", "notes", "approved", "owner", "room", "via", "retired", "watch", "url", "own")
 PUBLIC_FIELDS = ("mac", "ip", "online", "first_seen", "last_seen", "vendor", "random_mac", "conn", "label",
                  "notes", "approved", "group_manual", "auto", "model", "name", "mesh_parent", "mesh_node",
                  "is_router", "is_self", "maybe_same", "owner", "room", "via", "retired", "active_mac",
-                 "poor_name", "suggest", "noun", "indirect", "watch", "down", "url")
+                 "poor_name", "suggest", "noun", "indirect", "watch", "down", "url", "own")
 
 
 def device_json(i: Inventory, d: dict, full: bool = False) -> dict:
@@ -98,6 +100,21 @@ def device_json(i: Inventory, d: dict, full: bool = False) -> dict:
         out["ips"] = i.store.ip_history(i.macs_of(d))
         out["events"] = i.store.events(30, i.macs_of(d))
     return out
+
+
+FILE_FIELDS = ("id", "name", "type", "size", "added")
+
+
+def files_json(i: Inventory) -> dict[str, list[dict]]:
+    """Receipts by what they belong to."""
+    out: dict[str, list[dict]] = {}
+    for f in i.store.files():
+        out.setdefault(f["ref"], []).append({k: f[k] for k in FILE_FIELDS})
+    return out
+
+
+def item_json(it: dict) -> dict:
+    return {**{k: it.get(k) for k in ("name", "category", "owner", "room", "notes", "own", "created")}, "ref": f"item-{it['id']}"}
 
 
 def router_json(i: Inventory) -> dict:
@@ -125,16 +142,18 @@ async def h_state(request: web.Request):
         "now": time.time(),
         "groups": [{"id": g, "label": l, "color": c, "icon": ic} for g, l, c, ic in GROUPS],
         "devices": devs,
+        "items": [item_json(it) for it in i.store.items()],
+        "files": files_json(i),
         "router": router_json(i),
         "scan": i.sstate,
         "baseline": i.baseline,
         "events": {"all": i.store.events(EVENT_PAGE), "important": i.store.events(EVENT_PAGE, kinds=IMPORTANT)},
         "settings": {k: i.cfg[k] for k in ("scan_seconds", "clients_seconds", "offline_after", "port_probe",
                                          "mdns", "ssdp", "netbios", "device_traffic", "live_seconds")}
-                    | {k: i.cfg[k] for k in ("alert_new", "alert_watch")}
+                    | {k: i.cfg[k] for k in ("alert_new", "alert_watch", "currency")}
                     # the address itself stays on the server: for ntfy, Slack and Discord it works like a password
                     | {"alerts": urlsplit(i.cfg["alert_webhook"]).hostname or None, "alert_state": i.alert_state,
-                       "changed": sorted(i.saved)},
+                       "changed": sorted(i.saved), "currencies": CURRENCIES, "password": bool(CFG["app_password"])},
     })
 
 
@@ -333,6 +352,103 @@ async def _scan_now(i: Inventory) -> None:
         i.notify()
 
 
+def known(i: Inventory, ref: str) -> str:
+    """The device or item a ref names, in its stored spelling. 404 if there is none."""
+    if ref.lower().startswith("item-"):
+        if i.things.item(ref.lower()):
+            return ref.lower()
+    elif i.resolve(ref.upper()) in i.devices:
+        return i.resolve(ref.upper())
+    raise web.HTTPNotFound()
+
+
+async def h_item(request: web.Request):
+    """Create an item, change it, or delete it with its receipts."""
+    i = inv(request)
+    ref = request.match_info.get("ref")
+    ref = known(i, ref) if ref else None
+    if request.path.endswith("/delete"):
+        i.things.delete_item(ref)
+        i.notify()
+        return web.json_response({"ok": True})
+    try:
+        it = i.things.save_item(ref, await _body(request))
+    except ValueError as e:
+        return web.json_response({"error": str(e)}, status=400)
+    i.notify()
+    return web.json_response(item_json(it))
+
+
+async def h_add_file(request: web.Request):
+    """The file is the whole request body; its name is in ?name="""
+    i = inv(request)
+    ref = known(i, request.match_info["ref"])
+    data = bytearray()
+    async for chunk in request.content.iter_chunked(64 * 1024):
+        data += chunk
+        if len(data) > MAX_FILE:
+            return web.json_response({"error": f"That file is too big. The limit is {MAX_FILE // 1024 // 1024} MB."}, status=413)
+    try:
+        f = i.things.add_file(known(i, ref), request.query.get("name", ""), bytes(data))
+    except ValueError as e:
+        return web.json_response({"error": str(e)}, status=400)
+    i.notify()
+    return web.json_response({k: f[k] for k in FILE_FIELDS})
+
+
+async def h_file(request: web.Request):
+    i = inv(request)
+    f = i.store.file(int(request.match_info["id"]))
+    if not f:
+        raise web.HTTPNotFound()
+    if request.method == "POST":
+        i.things.delete_file(f)
+        i.notify()
+        return web.json_response({"ok": True})
+    path = i.things.file_path(f)
+    if not path.is_file():
+        raise web.HTTPNotFound()
+    return web.FileResponse(path, headers={"Content-Type": f["type"],
+                                           "Content-Disposition": f"inline; filename*=UTF-8''{quote(f['name'])}"})
+
+
+async def h_qr(request: web.Request):
+    """A QR code that opens this thing in the page, at the address the page is being used on."""
+    ref = known(inv(request), request.match_info["ref"])
+    out = io.BytesIO()
+    segno.make(f"{request.scheme}://{request.host}/#{ref}", error="m", micro=False).save(
+        out, kind="svg", scale=4, border=2, light="#fff", xmldecl=False, svgns=True)
+    return web.Response(body=out.getvalue(), content_type="image/svg+xml")
+
+
+def cell(v: object) -> str:
+    s = "" if v is None else str(v)
+    return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s  # stop spreadsheet formula injection
+
+
+async def h_items_csv(request: web.Request):
+    """Everything with purchase details, receipts, or that isn't on the network: a list to give an insurer."""
+    i = inv(request)
+    files = files_json(i)
+    rows = [{**item_json(it), "kind": it["category"]} for it in i.store.items()]
+    rows += [{"ref": d["mac"], "name": d.get("name"), "kind": (d.get("auto") or {}).get("kind"), "owner": d.get("owner"),
+              "room": d.get("room"), "notes": d.get("notes"), "own": d.get("own")}
+             for d in i.devices.values() if d.get("own") or d["mac"] in files]
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["name", "type", "owner", "room", "maker", "model", "serial", "shop", "bought", "price", "currency",
+                "warranty_until", "receipts", "notes", "id"])
+    for r in sorted(rows, key=lambda r: (r["name"] or "").lower()):
+        o = r.get("own") or {}
+        price = o.get("price")
+        w.writerow([cell(v) for v in (
+            r["name"], r["kind"], r["owner"], r["room"], o.get("maker"), o.get("model"), o.get("serial"), o.get("shop"),
+            o.get("bought"), None if price is None else f"{price:.2f}", None if price is None else i.cfg["currency"],
+            o.get("warranty"), len(files.get(r["ref"], [])), r["notes"], r["ref"])])
+    return web.Response(text="\ufeff" + buf.getvalue(), content_type="text/csv", charset="utf-8",
+                        headers={"Content-Disposition": 'attachment; filename="belongings.csv"'})
+
+
 CSV_COLS = ["name", "owner", "room", "group", "kind", "model", "ip", "mac", "random_mac", "vendor", "conn", "online",
             "approved", "retired", "first_seen", "last_seen", "notes"]
 
@@ -353,10 +469,7 @@ async def h_export(request: web.Request):
             v = (d.get("auto") or {}).get("kind") if c == "kind" else d.get(c)
             if c in ("first_seen", "last_seen") and v:
                 v = time.strftime("%Y-%m-%d %H:%M", time.localtime(v))
-            s = "" if v is None else str(v)
-            if s[:1] in ("=", "+", "-", "@"):
-                s = "'" + s  # stop spreadsheet formula injection from device-supplied names
-            row.append(s)
+            row.append(cell(v))
         w.writerow(row)
     return web.Response(text=buf.getvalue(), content_type="text/csv",
                         headers={"Content-Disposition": 'attachment; filename="network-inventory.csv"'})
@@ -423,6 +536,14 @@ def make_app() -> web.Application:
     r.add_post("/api/device/{mac}/probe", h_probe)
     r.add_post("/api/approve-all", h_approve_all)
     r.add_post("/api/router", h_router)
+    r.add_post("/api/items", h_item)
+    r.add_get("/api/items.csv", h_items_csv)
+    r.add_post("/api/items/{ref}", h_item)
+    r.add_post("/api/items/{ref}/delete", h_item)
+    r.add_post("/api/files/{ref}", h_add_file)
+    r.add_get(r"/api/file/{id:\d{1,9}}", h_file)
+    r.add_post(r"/api/file/{id:\d{1,9}}/delete", h_file)
+    r.add_get("/api/qr/{ref}", h_qr)
     r.add_get("/api/export.{fmt:csv|json}", h_export)
     r.add_get("/api/debug/router", h_debug)
     r.add_static("/", STATIC, show_index=False, append_version=False)

@@ -21,6 +21,14 @@ const ICONS = {
   open: "M14 4h6v6M20 4l-9 9M18 14v6H4V6h6",
   power: "M12 3v9M6.5 7a8 8 0 1 0 11 0",
   wired: "M4 4h16v11H4zM8 15v5h8v-5M8 8v3M12 8v3M16 8v3",
+  box: "M3 7l9-4 9 4v10l-9 4-9-4zM3 7l9 4 9-4M12 11v10",
+  washer: "M5 3h14v18H5zM8 6h.01M11 6h.01M12 18a4 4 0 1 0 0-8 4 4 0 0 0 0 8z",
+  sofa: "M5 11V7a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v4M3 11a2 2 0 0 1 4 0v3h10v-3a2 2 0 0 1 4 0v7H3zM6 18v2M18 18v2",
+  tool: "M14.5 6.5a4 4 0 0 1 5-3l-2.5 2.5 1 2 2 1L22.5 6.5a4 4 0 0 1-5.5 5L8 20.5a2 2 0 0 1-4-4L13 8a4 4 0 0 1 1.5-1.5z",
+  cup: "M4 8h13v6a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5zM17 9h2a2 2 0 0 1 0 5h-2M8 2v3M12 2v3",
+  leaf: "M5 19c0-9 5-14 15-14 0 10-5 15-13 13M5 21c1-5 4-8 9-10",
+  bike: "M6 19a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM18 19a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM6 15l4-7h6l2 7M10 8l3 7H6M9 5h3M16 8l-1-3h3",
+  gem: "M6 4h12l4 6-10 11L2 10zM2 10h20M9 10l3 11 3-11-3-6z",
   mesh: "M3 15a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 13V8M8.5 6.5a5 5 0 0 1 7 0M6 4a8.5 8.5 0 0 1 12 0",
 };
 const svgIcon = (k, color) => `<svg viewBox="0 0 24 24" stroke="${esc(color || "currentColor")}"><path d="${ICONS[k] || ICONS.question}"/></svg>`;
@@ -31,6 +39,7 @@ const S = {
   groupBy: "type", sort: { k: "name", dir: 1 }, drafts: {},
   act: { q: "", mac: "", extra: [], more: null, token: 0 }, openRuns: new Set(),
   showOffline: false, labels: true, ips: true, traffic: true, hover: null, folds: [], wifi: null,
+  itemFilter: "all", itemSort: { k: "name", dir: 1 }, print: null,
 };
 const byMac = () => Object.fromEntries((S.state?.devices || []).map((d) => [d.mac, d]));
 const groupInfo = (id) => (S.state?.groups || []).find((g) => g.id === id) || { id, label: id, color: "#94a3b8", icon: "question" };
@@ -85,7 +94,7 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many || one + "s"}`;
 const GONE_DAYS = 14;
 const isGone = (d) => !d.online && !d.retired && !d.is_router && Date.now() / 1000 - (d.last_seen || d.first_seen) > GONE_DAYS * 86400;
 const ROOMS = ["Living room", "Kitchen", "Bedroom", "Bathroom", "Office", "Hall", "Garage", "Garden", "Loft"];
-const used = (k) => [...new Set(S.state.devices.map((d) => d[k]).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+const used = (k) => [...new Set([...S.state.devices, ...S.state.items].map((d) => d[k]).filter(Boolean))].sort((a, b) => a.localeCompare(b));
 
 // ------------------------------------------------------------------ API
 async function api(path, body) {
@@ -147,6 +156,7 @@ function render() {
   if (S.view === "home") renderHome();
   if (S.view === "map") renderMap();
   if (S.view === "devices") renderDevices();
+  if (S.view === "items") renderItems();
   if (S.view === "review") renderReview();
   if (S.view === "activity") {
     renderEvents();
@@ -232,6 +242,10 @@ function attention() {
   if (weak.length > 3) out.push({ icon: "wifi", c: "warn", t: `${weak.length - 3} more with a weak signal`, s: names(weak.slice(3)), go: 'data-go="devices" data-filter="wifi"' });
   if (odd.length === 1) out.push({ icon: "wired", c: "info", t: `${odd[0].name} is probably behind an extender`, s: "Choose which one it connects through", go: `data-open="${odd[0].mac}"` });
   else if (odd.length) out.push({ icon: "wired", c: "info", t: `${odd.length} devices are probably behind an extender`, s: names(odd), go: 'data-go="devices" data-filter="online"' });
+  for (const t of things()) {
+    const w = warranty(t.own);
+    if (w && w.n >= 0 && w.n <= 30) out.push({ icon: "box", c: "info", t: `Warranty for ${t.name} ${w.n ? `ends in ${plural(w.n, "day")}` : "ends today"}`, s: "Worth a check before it runs out", go: `data-open="${t.ref}"` });
+  }
   if (gone.length) out.push({ icon: "question", c: "info", t: `${plural(gone.length, "device")} not seen for two weeks`, s: names(gone), go: 'data-go="review" data-to="#gone-card"' });
   if (poor.length) out.push({ icon: "bulb", c: "info", t: `${plural(poor.length, "device")} could use a better name`, s: names(poor), go: 'data-go="review" data-to="#names-card"' });
   return { list: out, fresh, weak };
@@ -963,6 +977,292 @@ async function loadSignal(d, days) {
   plot.onpointerleave = () => { cross.setAttribute("visibility", "hidden"); $("#sig-read").textContent = summary; };
 }
 
+// ------------------------------------------------------------------ ITEMS
+// Things you own: items that aren't on the network, and devices with purchase details or receipts.
+// A "ref" names one: a MAC address, or "item-7".
+const CATS = {
+  appliance: ["Appliance", "washer", "#38bdf8"], electronics: ["Electronics", "tv", "#f472b6"], furniture: ["Furniture", "sofa", "#a78bfa"],
+  tools: ["Tools", "tool", "#fbbf24"], kitchen: ["Kitchen", "cup", "#2dd4bf"], garden: ["Garden", "leaf", "#34d399"],
+  sport: ["Bikes & sport", "bike", "#60a5fa"], valuables: ["Jewellery & valuables", "gem", "#f87171"], other: ["Other", "box", "#94a3b8"],
+};
+const isItem = (ref) => /^item-\d+$/.test(ref || "");
+const filesOf = (ref) => S.state.files[ref] || [];
+const hasOwn = (o) => !!o && Object.keys(o).length > 0;
+function itemThing(it) {
+  const [kind, icon, color] = CATS[it.category] || CATS.other;
+  return { ...it, own: it.own || {}, kind, icon, color };
+}
+function deviceThing(d) {
+  const g = groupInfo(d.group);
+  return { ref: d.mac, name: d.name, owner: d.owner, room: d.room, notes: d.notes, own: d.own || {}, kind: d.auto?.kind || g.label, icon: iconFor(d), color: g.color, dev: d };
+}
+const things = () => [...S.state.items.map(itemThing), ...S.state.devices.filter((d) => hasOwn(d.own) || filesOf(d.mac).length).map(deviceThing)];
+function thingOf(ref) {
+  if (isItem(ref)) { const it = S.state.items.find((x) => x.ref === ref); return it && itemThing(it); }
+  const d = byMac()[ref];
+  return d && deviceThing(d);
+}
+
+function money(v, whole) {
+  const o = { style: "currency", currency: S.state.settings.currency };
+  if (whole) o.maximumFractionDigits = 0;
+  try { return new Intl.NumberFormat(undefined, o).format(v); } catch (e) { return `${v} ${o.currency}`; }
+}
+const isoDate = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const parseDay = (s) => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
+const day = (s) => (s ? parseDay(s).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : "");
+const daysTo = (s) => Math.round((parseDay(s) - parseDay(isoDate(new Date()))) / 86400000);
+function addYears(iso, n) {
+  const d = parseDay(iso), m = d.getMonth();
+  d.setFullYear(d.getFullYear() + n);
+  if (d.getMonth() !== m) d.setDate(0); // 29 February
+  return isoDate(d);
+}
+const SOON = 60;
+function warranty(o) {
+  if (!o?.warranty) return null;
+  const n = daysTo(o.warranty);
+  if (n < 0) return { n, c: "", text: `ended ${day(o.warranty)}` };
+  if (n === 0) return { n, c: "warn", text: "ends today" };
+  return n <= SOON ? { n, c: "warn", text: `${plural(n, "day")} left` } : { n, c: "good", text: `until ${day(o.warranty)}` };
+}
+const warrantyTag = (o) => { const w = warranty(o); return w ? `<span class="tag ${w.c}">${esc(w.text)}</span>` : ""; };
+
+// "1,299.50", "1.299,50", "€ 80" and "80 EUR" are all prices
+function parsePrice(text) {
+  if (!text.trim()) return null;
+  let s = text.replace(/[\s€£$'’]/g, "").replace(/^[a-z]{2,3}|[a-z]{2,3}$/gi, "");
+  const last = Math.max(s.lastIndexOf("."), s.lastIndexOf(","));
+  if (last >= 0 && s.length - last - 1 !== 3) s = s.slice(0, last).replace(/[.,]/g, "") + "." + s.slice(last + 1);
+  else s = s.replace(/[.,]/g, "");
+  if (!/^(\d+\.?\d*|\.\d+)$/.test(s)) throw new Error("The price should be a number, such as 249.99");
+  return Number(s);
+}
+
+const ITEM_FILTERS = [
+  ["all", "All", () => true],
+  ["home", "Not on network", (t) => !t.dev],
+  ["net", "Network devices", (t) => !!t.dev],
+  ["warranty", "Warranty", (t) => !!t.own.warranty],
+  ["noreceipt", "No receipt", (t) => !filesOf(t.ref).length],
+];
+const ITEM_COLS = [
+  ["name", "Name", (t) => t.name.toLowerCase()], ["room", "Room", (t) => (t.room || "").toLowerCase()], ["owner", "Owner", (t) => (t.owner || "").toLowerCase()],
+  ["bought", "Bought", (t) => t.own.bought || ""], ["price", "Price", (t) => t.own.price ?? ""], ["warranty", "Warranty", (t) => t.own.warranty || ""], ["files", "Receipts", (t) => filesOf(t.ref).length || ""],
+];
+const thingIcon = (t) => `<span class="ico" data-c="${t.color}">${svgIcon(t.icon, t.color)}</span>`;
+
+function renderItems() {
+  if (S.print) return renderLabels();
+  $("#labels-card").hidden = true;
+  $("#items-main").hidden = false;
+  const all = things(), q = $("#item-search").value.trim().toLowerCase(), se = S.state.settings;
+  const priced = all.filter((t) => t.own.price != null), total = priced.reduce((s, t) => s + t.own.price, 0);
+  const soon = all.filter((t) => { const w = warranty(t.own); return w && w.n >= 0 && w.n <= SOON; });
+  const nofile = all.filter((t) => !filesOf(t.ref).length);
+  const tile = (label, v, note, f, c = "") => `<button class="tile ${c}" data-if="${f}"><span class="label">${label}</span><b>${esc(v)}</b><span class="hint">${esc(note)}</span></button>`;
+  $("#item-tiles").innerHTML = tile("Items", all.length, `${all.filter((t) => t.dev).length} on the network`, "all")
+    + tile("Total paid", money(total, true), `${priced.length} of ${all.length} have a price`, "all")
+    + tile("Warranty ending", soon.length, `in the next ${SOON} days`, "warranty", soon.length ? "warn" : "")
+    + tile("No receipt", nofile.length, "nothing attached", "noreceipt");
+  $("#item-lock").hidden = se.password;
+  $("#item-filter").innerHTML = ITEM_FILTERS.map(([k, l, f]) => `<button data-if="${k}" class="${S.itemFilter === k ? "on" : ""}">${l} <span>${all.filter(f).length}</span></button>`).join("");
+  const add = $("#item-device"), rest = active().filter((d) => !hasOwn(d.own) && !filesOf(d.mac).length).sort((a, b) => a.name.localeCompare(b.name));
+  if (document.activeElement !== add) add.innerHTML = `<option value="">Add a network device…</option>${rest.map((d) => `<option value="${d.mac}">${esc(d.name)}${d.ip ? ` (${esc(d.ip)})` : ""}</option>`).join("")}`;
+  const { k, dir } = S.itemSort, key = ITEM_COLS.find((c) => c[0] === k)[2];
+  const list = all.filter(ITEM_FILTERS.find((f) => f[0] === S.itemFilter)[2])
+    .filter((t) => !q || [t.name, t.kind, t.room, t.owner, t.notes, t.own.maker, t.own.model, t.own.serial, t.own.shop].join(" ").toLowerCase().includes(q))
+    .sort((a, b) => { const x = key(a), y = key(b); return x === y ? a.name.localeCompare(b.name) : x === "" ? 1 : y === "" ? -1 : (x < y ? -1 : 1) * dir; }); // blanks last either way
+  const none = '<span class="none">–</span>', box = $("#item-list");
+  const what = (t) => [t.kind, t.own.maker, t.own.model].filter(Boolean).join(" · ");
+  if (!list.length) {
+    box.innerHTML = `<div class="empty">${all.length ? "Nothing matches." : "Nothing here yet. Add an item, or add purchase details to a network device."}</div>`;
+  } else if (wide.matches) {
+    box.innerHTML = `<table class="devs"><thead><tr>${ITEM_COLS.map(([c, l]) => `<th scope="col" ${c === k ? `aria-sort="${dir > 0 ? "ascending" : "descending"}"` : ""}><button data-isort="${c}">${l}${c === k ? `<i>${dir > 0 ? "▲" : "▼"}</i>` : ""}</button></th>`).join("")}</tr></thead><tbody>
+      ${list.map((t) => `<tr data-open="${t.ref}"><td><div class="cell">${thingIcon(t)}<div class="main"><button class="n">${esc(t.name)}</button><div class="hint">${esc(what(t))}</div></div></div></td>
+      <td>${esc(t.room) || none}</td><td>${esc(t.owner) || none}</td><td class="nowrap">${esc(day(t.own.bought)) || none}</td><td class="nowrap">${t.own.price != null ? esc(money(t.own.price)) : none}</td>
+      <td class="nowrap">${warrantyTag(t.own) || none}</td><td>${filesOf(t.ref).length || none}</td></tr>`).join("")}</tbody></table>`;
+  } else {
+    box.innerHTML = list.map((t) => `<div class="dev" data-open="${t.ref}">${thingIcon(t)}<div class="main"><button class="n">${esc(t.name)}</button>
+      <div class="d">${esc([what(t), t.room].filter(Boolean).join(" · "))}</div></div>
+      <div class="r"><div>${t.own.price != null ? esc(money(t.own.price)) : ""}</div>${warrantyTag(t.own)}</div></div>`).join("");
+  }
+  paintVars(box);
+}
+$("#item-search").addEventListener("input", renderItems);
+$("#item-device").addEventListener("change", (e) => {
+  const mac = e.target.value;
+  e.target.value = "";
+  e.target.blur();
+  if (mac) { S.folds[0] = true; openSheet(mac, "#own"); }
+});
+$("#view-items").addEventListener("click", (e) => {
+  const f = e.target.closest("[data-if]"), s = e.target.closest("[data-isort]");
+  if (f) { S.itemFilter = f.dataset.if; renderItems(); }
+  if (s) {
+    const k = s.dataset.isort;
+    S.itemSort = { k, dir: S.itemSort.k === k ? -S.itemSort.dir : ["price", "bought", "files"].includes(k) ? -1 : 1 };
+    renderItems();
+  }
+});
+$("#item-new").onclick = () => openItem(null);
+$("#item-print").onclick = () => startLabels(things().map((t) => t.ref));
+
+// printable labels: a QR code that opens the thing in this page
+function startLabels(refs) {
+  S.print = { refs, off: new Set() };
+  closeSheet();
+  goTo("items");
+}
+function renderLabels() {
+  const card = $("#labels-card");
+  $("#items-main").hidden = true;
+  card.hidden = false;
+  const key = S.print.refs.join();
+  if (card.dataset.key === key && $("#labels").children.length) return; // keep the ticks while the page refreshes
+  card.dataset.key = key;
+  const list = S.print.refs.map(thingOf).filter(Boolean).sort((a, b) => a.name.localeCompare(b.name));
+  $("#labels").innerHTML = list.map((t) => `<label class="lab"><input type="checkbox" checked data-lab="${t.ref}" aria-label="Print the label for ${esc(t.name)}">
+    <img src="/api/qr/${t.ref}" alt="" width="96" height="96"><span><b>${esc(t.name)}</b><small>${esc([t.room, t.owner].filter(Boolean).join(" · "))}</small><small>${isItem(t.ref) ? `No. ${t.ref.slice(5)}` : esc(t.ref)}</small></span></label>`).join("")
+    || `<div class="empty">Nothing to print yet. Add an item first.</div>`;
+  $("#labels-host").textContent = location.origin;
+  countLabels();
+}
+function countLabels() {
+  const boxes = $$("#labels input"), n = boxes.filter((b) => b.checked).length;
+  boxes.forEach((b) => b.parentElement.classList.toggle("off", !b.checked));
+  $("#labels-print").disabled = !n;
+  $("#labels-print").textContent = n ? `Print ${plural(n, "label")}` : "Print";
+  $("#labels-all").textContent = n === boxes.length ? "Untick all" : "Tick all";
+}
+$("#labels").addEventListener("change", countLabels);
+$("#labels-all").onclick = () => { const b = $$("#labels input"), on = b.some((x) => !x.checked); b.forEach((x) => (x.checked = on)); countLabels(); };
+$("#labels-print").onclick = () => print();
+$("#labels-done").onclick = () => { S.print = null; $("#labels-card").dataset.key = ""; renderItems(); };
+
+// ---- purchase details and receipts, shared by the item and device panels
+function ownForm(o = {}) {
+  const f = (k, label, extra = "") => `<div class="form-row"><label for="o-${k}">${label}</label><input type="text" id="o-${k}" value="${esc(o[k] ?? "")}" autocomplete="off" ${extra}></div>`;
+  return `<div class="two">${f("maker", "Maker", 'maxlength="60"')}${f("model", "Model", 'maxlength="80"')}</div>
+    ${f("serial", "Serial number", 'maxlength="80"')}
+    <div class="two">${f("shop", "Bought from", 'maxlength="80"')}${f("price", `Price (${esc(S.state.settings.currency)})`, 'inputmode="decimal" maxlength="20"')}</div>
+    <div class="two"><div class="form-row"><label for="o-bought">Bought on</label><input type="date" id="o-bought" value="${esc(o.bought || "")}"></div>
+      <div class="form-row"><label for="o-warranty">Warranty until</label><input type="date" id="o-warranty" value="${esc(o.warranty || "")}"></div></div>
+    <div class="ideas" id="o-years"><span class="hint">Warranty length:</span>${[1, 2, 3, 5].map((n) => `<button type="button" class="idea" data-y="${n}">${plural(n, "year")}</button>`).join("")}</div>`;
+}
+const readOwn = () => ({ ...Object.fromEntries(["maker", "model", "serial", "shop", "bought", "warranty"].map((k) => [k, $(`#o-${k}`).value || null])), price: parsePrice($("#o-price").value) });
+function bindOwn() {
+  $("#o-years").onclick = (e) => {
+    const b = e.target.closest("[data-y]");
+    if (!b) return;
+    if (!$("#o-bought").value) { $("#o-bought").focus(); return; }
+    $("#o-warranty").value = addYears($("#o-bought").value, +b.dataset.y);
+  };
+}
+
+const filesBox = () => `<h3>Receipts, photos and manuals</h3><div id="files"></div>
+  <div class="actions"><label class="btn small file-btn">Add a photo or PDF<input type="file" id="f-files" class="sr" multiple accept="image/jpeg,image/png,image/webp,application/pdf"></label><span class="hint" id="files-msg" role="status"></span></div>`;
+function renderFiles(ref) {
+  const size = (n) => (n < 1e6 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1048576).toFixed(1)} MB`);
+  $("#files").innerHTML = filesOf(ref).map((f) => `<div class="file"><a href="/api/file/${f.id}" target="_blank" rel="noopener">${f.type.startsWith("image/") ? `<img src="/api/file/${f.id}" alt="" loading="lazy">` : '<span class="pdf">PDF</span>'}
+    <span class="main"><b>${esc(f.name)}</b><span class="hint">${size(f.size)} · added ${esc(when(f.added))}</span></span></a>
+    <button class="btn small danger" data-delfile="${f.id}" aria-label="Delete ${esc(f.name)}">Delete</button></div>`).join("") || `<div class="hint">None yet.</div>`;
+}
+// Photos are made smaller here first. That also drops the place where they were taken.
+async function shrink(file) {
+  if (!file.type.startsWith("image/")) return file;
+  try {
+    const im = await createImageBitmap(file), k = Math.min(1, 2200 / Math.max(im.width, im.height));
+    if (k === 1 && file.type === "image/png" && file.size < 2e6) return file; // a screenshot: leave it sharp
+    const c = document.createElement("canvas");
+    c.width = Math.round(im.width * k);
+    c.height = Math.round(im.height * k);
+    const g = c.getContext("2d");
+    g.fillStyle = "#fff";
+    g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(im, 0, 0, c.width, c.height);
+    return (await new Promise((r) => c.toBlob(r, "image/jpeg", 0.86))) || file;
+  } catch (e) { return file; }
+}
+function bindFiles(ref) {
+  renderFiles(ref);
+  const msg = (t) => { if (S.sel === ref && $("#files-msg")) $("#files-msg").textContent = t; };
+  const refresh = async () => { await loadState(true); if (S.sel === ref && $("#files")) renderFiles(ref); };
+  $("#f-files").onchange = async (e) => {
+    const list = [...e.target.files], bad = [];
+    for (const [n, file] of list.entries()) {
+      msg(list.length > 1 ? `Adding ${n + 1} of ${list.length}…` : "Adding…");
+      try {
+        const r = await fetch(`/api/files/${ref}?name=${encodeURIComponent(file.name)}`, { method: "POST", body: await shrink(file), headers: { "X-Requested-With": "inventory" } });
+        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+      } catch (err) { bad.push(`${file.name}: ${err.message}`); }
+    }
+    e.target.value = "";
+    await refresh();
+    msg(bad.join(" "));
+  };
+  $("#files").onclick = async (e) => {
+    const b = e.target.closest("[data-delfile]");
+    if (!b || !confirm("Delete this file? It can't be undone.")) return;
+    try { await api(`/api/file/${b.dataset.delfile}/delete`, {}); await refresh(); } catch (err) { msg(err.message); }
+  };
+}
+
+// ---- the item panel (ref null: a new item)
+function openItem(ref) {
+  const it = ref ? S.state.items.find((x) => x.ref === ref) : { name: "", category: "appliance", own: {} };
+  S.sel = ref || "new";
+  $("#sheet").hidden = $("#sheet-bg").hidden = false;
+  if (!it) { $("#sh-name").textContent = "Not found"; $("#sh-sub").textContent = ""; $("#sh-icon").innerHTML = svgIcon("box"); $("#sh-body").innerHTML = `<div class="empty">This item has been deleted.</div>`; return; }
+  refreshSheetHeader();
+  $("#sh-body").innerHTML = `
+    <div class="form-row"><label for="i-name">Name</label><input type="text" id="i-name" value="${esc(it.name)}" placeholder="Washing machine" maxlength="80" autocomplete="off"></div>
+    <div class="form-row"><label for="i-cat">Type</label><select id="i-cat">${Object.entries(CATS).map(([k, [l]]) => `<option value="${k}" ${it.category === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+    <div class="two">
+      <div class="form-row"><label for="i-owner">Owner</label><input type="text" id="i-owner" list="owners" value="${esc(it.owner || "")}" placeholder="Whose is it?" maxlength="40" autocomplete="off"></div>
+      <div class="form-row"><label for="i-room">Room</label><input type="text" id="i-room" list="rooms" value="${esc(it.room || "")}" placeholder="Where is it?" maxlength="40" autocomplete="off"></div>
+    </div>
+    ${ownForm(it.own || {})}
+    <div class="form-row"><label for="i-notes">Notes</label><textarea id="i-notes" maxlength="2000">${esc(it.notes || "")}</textarea></div>
+    <div class="actions"><button class="btn primary" id="i-save">${ref ? "Save" : "Add item"}</button><span class="hint" id="i-msg" role="status"></span></div>
+    ${ref ? `${filesBox()}<h3>More</h3><div class="actions"><button class="btn small" id="i-label">Print a label</button><button class="btn small danger" id="i-del">Delete item</button></div>`
+      : `<div class="hint">You can add receipts and photos once it's saved.</div>`}`;
+  $("#sh-body").scrollTop = 0;
+  bindOwn();
+  $("#i-save").onclick = async (e) => {
+    const b = e.currentTarget;
+    b.disabled = true;
+    try {
+      const j = await api(ref ? `/api/items/${ref}` : "/api/items", { name: $("#i-name").value, category: $("#i-cat").value, owner: $("#i-owner").value, room: $("#i-room").value, notes: $("#i-notes").value, own: readOwn() });
+      await loadState(true);
+      if (S.sel !== (ref || "new")) return;
+      if (!ref) { openItem(j.ref); $("#i-msg").textContent = "Added. Receipts and photos can go below."; }
+      else { refreshSheetHeader(); $("#i-msg").textContent = "Saved"; }
+    } catch (err) { if ($("#i-msg")) $("#i-msg").textContent = err.message; }
+    b.disabled = false;
+  };
+  if (!ref) { if (matchMedia("(hover: hover)").matches) $("#i-name").focus(); return; }
+  bindFiles(ref);
+  $("#i-label").onclick = () => startLabels([ref]);
+  $("#i-del").onclick = async () => {
+    const n = filesOf(ref).length;
+    if (!confirm(`Delete ${it.name}${n ? ` and its ${plural(n, "file")}` : ""}? It can't be undone.`)) return;
+    try { await api(`/api/items/${ref}/delete`, {}); closeSheet(); loadState(true); } catch (err) { $("#i-msg").textContent = err.message; }
+  };
+}
+
+// A label's QR code opens this page with the thing's ref after the #.
+function openFromHash() {
+  let ref = "";
+  try { ref = decodeURIComponent(location.hash.slice(1)); } catch (e) { /* not ours */ }
+  if (!isItem(ref) && !/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/i.test(ref)) return;
+  history.replaceState(null, "", location.pathname); // so a reload doesn't open it again
+  if (isItem(ref)) { S.print = null; goTo("items"); openItem(ref); return; }
+  const d = devOf(ref.toUpperCase());
+  if (d) { goTo("devices"); openSheet(d.mac); }
+}
+addEventListener("hashchange", () => { if (S.state) openFromHash(); });
+
 // ------------------------------------------------------------------ REVIEW
 // What is typed but not saved yet lives in S.drafts, so the 15-second refresh never loses it.
 const draft = (d) => ({ label: d.label || "", owner: d.owner || "", room: d.room || "", ...S.drafts[d.mac] });
@@ -1194,6 +1494,8 @@ function renderSettings() {
       <select id="watch-add" aria-label="Watch another device"><option value="">Watch another device…</option>${rest.map((d) => `<option value="${d.mac}">${esc(d.name)}${d.ip ? ` (${esc(d.ip)})` : ""}</option>`).join("")}</select>`;
     paintVars($("#alerts-card"));
   }
+  if (!busy("#items-card")) $("#items-card").innerHTML = `<h2>Items</h2><label class="set"><span class="main"><b>Currency</b><span class="hint">Used for every price</span></span>
+    <select data-set="currency">${se.currencies.map((c) => `<option ${c === se.currency ? "selected" : ""}>${c}</option>`).join("")}</select></label>`;
   if (!busy("#scan-card")) $("#scan-card").innerHTML = `<div class="row between"><h2>Finding devices</h2>
     <button class="btn small" data-act="scan" ${!sc.enabled || sc.running ? "disabled" : ""}>${sc.running ? "Scanning…" : "Scan now"}</button></div>
     <div class="hint">${sc.enabled ? `Scanning ${esc(sc.subnet || "")}. Last scan ${esc(ago(sc.last))}${sc.last ? `, ${sc.found} answered` : ""}.` : `The network scan is off. ${esc(sc.error || "")}`}</div>
@@ -1211,7 +1513,7 @@ $("#view-router").addEventListener("change", async (e) => {
   const el = e.target;
   try {
     if (el.id === "watch-add" && el.value) { const mac = el.value; el.blur(); await api(`/api/device/${mac}`, { watch: true }); }
-    else if (el.dataset.set) { el.blur(); await api("/api/settings", { [el.dataset.set]: el.type === "checkbox" ? el.checked : +el.value }); }
+    else if (el.dataset.set) { el.blur(); await api("/api/settings", { [el.dataset.set]: el.type === "checkbox" ? el.checked : el.dataset.set === "currency" ? el.value : +el.value }); }
     else return;
   } catch (err) { alert(err.message); }
   loadState(true);
@@ -1219,7 +1521,8 @@ $("#view-router").addEventListener("change", async (e) => {
 $("#view-router").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.id === "hook") $("[data-act=alert-save]").click(); });
 
 // ------------------------------------------------------------------ DEVICE SHEET
-async function openSheet(mac) {
+async function openSheet(mac, to) {
+  if (isItem(mac)) return openItem(mac);
   S.sel = mac;
   $("#sheet").hidden = $("#sheet-bg").hidden = false;
   refreshSheetHeader();
@@ -1228,10 +1531,21 @@ async function openSheet(mac) {
   highlight(mac);
   try {
     const d = await api(`/api/device/${mac}`);
+    if (S.sel !== mac) return;
     renderSheet(d);
+    if (to && $(to)) $(to).scrollIntoView();
   } catch (e) { $("#sh-body").innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
 }
 function refreshSheetHeader() {
+  if (S.sel === "new" || isItem(S.sel)) {
+    const t = S.sel === "new" ? { name: "New item", kind: "Something that isn't on the network", icon: "box", color: CATS.other[2] } : thingOf(S.sel);
+    if (!t) return;
+    $("#sh-icon").innerHTML = svgIcon(t.icon, t.color);
+    $("#sh-icon").style.background = t.color + "22";
+    $("#sh-name").textContent = t.name;
+    $("#sh-sub").textContent = S.sel === "new" ? t.kind : `${t.kind} · No. ${S.sel.slice(5)}`;
+    return;
+  }
   const d = byMac()[S.sel];
   if (!d) return;
   const g = groupInfo(d.group);
@@ -1301,6 +1615,11 @@ function renderSheet(d) {
     ${(d.events || []).slice(0, 6).map((e) => `<div class="ev"><time>${esc(when(e.ts))}</time><span class="k ${esc(e.kind)}"></span><span class="t">${esc(e.text)}</span></div>`).join("") || '<div class="hint">–</div>'}
     ${(d.events || []).length > 6 ? `<div class="actions"><button class="btn small" data-go="activity" data-device="${d.mac}">All its activity</button></div>` : ""}
 
+    <details class="fold" id="own"><summary>Purchase, warranty and receipts ${warrantyTag(d.own)}</summary>
+      ${ownForm(d.own || {})}
+      <div class="actions"><button class="btn primary" id="f-save2">Save</button><button class="btn small" id="f-label2">Print a label</button><span class="hint" id="f-msg2" role="status"></span></div>
+      ${filesBox()}
+    </details>
     <details class="fold"><summary>Technical details</summary>
       <div class="form-row"><label for="f-url">Web page address</label><input type="text" id="f-url" inputmode="url" value="${esc(d.url || "")}" placeholder="${esc(d.page || "http://…")}" maxlength="300" autocomplete="off">
       <div class="hint">Only needed if “Open web page” is missing or goes to the wrong place. Save with the button above.</div></div><dl class="kv">
@@ -1345,20 +1664,26 @@ function renderSheet(d) {
       <button class="btn danger small" id="f-forget">Remove from inventory</button></div></details>`}`;
   $$("#sh-body .fold").forEach((el, i) => { el.open = !!S.folds[i]; el.ontoggle = () => (S.folds[i] = el.open); });
 
-  $("#f-save").onclick = async () => {
+  bindOwn();
+  bindFiles(d.mac);
+  $("#f-label2").onclick = () => startLabels([d.mac]);
+  $("#f-save").onclick = $("#f-save2").onclick = async (ev) => {
+    const msg = ev.currentTarget.id === "f-save2" ? "#f-msg2" : "#f-msg", top = $("#sh-body").scrollTop;
     const g = $("#f-group").value;
     try {
       const nd = await api(`/api/device/${d.mac}`, {
         owner: $("#f-owner").value, room: $("#f-room").value, ...($("#f-via") ? { via: $("#f-via").value } : {}),
         label: $("#f-label").value, group: g === "auto" ? null : g,
-        notes: $("#f-notes").value, approved: $("#f-approved").checked, url: $("#f-url").value,
+        notes: $("#f-notes").value, approved: $("#f-approved").checked, own: readOwn(), url: $("#f-url").value,
         ...($("#f-watch") && $("#f-watch").checked !== !!d.watch ? { watch: $("#f-watch").checked } : {}),
       });
-      $("#f-msg").textContent = "Saved";
       await loadState(true);
+      if (S.sel !== d.mac) return;
       renderSheet(nd);
       refreshSheetHeader();
-    } catch (e) { $("#f-msg").textContent = e.message; }
+      $(msg).textContent = "Saved";
+      $("#sh-body").scrollTop = top;
+    } catch (e) { if ($(msg)) $(msg).textContent = e.message; }
   };
   loadSignal(d, 1).catch(() => {});
   $$("#sig-box [data-days]").forEach((b) => (b.onclick = () => loadSignal(d, +b.dataset.days).catch(() => {})));
@@ -1399,7 +1724,7 @@ function renderSheet(d) {
   if ($("#f-retire")) $("#f-retire").onclick = () => act(`/api/device/${d.mac}`, { retired: !d.retired });
   const f = $("#f-forget");
   if (f) f.onclick = async () => {
-    if (!confirm(`Remove ${d.name} from the inventory? If it is still on the network it will come back as a new device.`)) return;
+    if (!confirm(`Remove ${d.name} from the inventory? ${hasOwn(d.own) || filesOf(d.mac).length ? "Its purchase details and receipts are deleted too, for good. " : ""}If it is still on the network it will come back as a new device.`)) return;
     await api(`/api/device/${d.mac}/forget`, {});
     closeSheet();
     loadState(true);
@@ -1419,7 +1744,8 @@ function startLive() {
   try { setGroupBy(localStorage.getItem("groupBy")); } catch (e) { /* ignore */ }
   await loadState(true);
   if (!S.state) { setTimeout(() => location.reload(), 10000); return; } // the app is still starting
-  showView(["home", "map", "devices", "review", "activity", "router"].includes(v) ? v : "home");
+  showView(["home", "map", "devices", "items", "review", "activity", "router"].includes(v) ? v : "home");
+  openFromHash();
   startLive();
   setInterval(() => loadState(false), 15000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) { loadState(false); loadLive(); } });

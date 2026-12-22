@@ -25,6 +25,7 @@ const svgIcon = (k, color) => `<svg viewBox="0 0 24 24" stroke="${esc(color || "
 const S = {
   state: null, version: null, live: null, view: "map", sel: null,
   devFilter: "online", evFilter: "important", hidden: new Set(),
+  groupBy: "type", drafts: {}, older: { all: [], important: [] }, olderDone: {},
   showOffline: false, labels: true, ips: true, traffic: true, hover: null,
 };
 const byMac = () => Object.fromEntries((S.state?.devices || []).map((d) => [d.mac, d]));
@@ -57,6 +58,18 @@ function when(ts) {
   return `${d.toLocaleDateString([], { day: "numeric", month: "short" })} ${t}`;
 }
 const connLabel = (c) => (c === "wired" ? "Wired" : c ? c + " Wi-Fi" : "–");
+// How a device really connects: the router calls everything behind an extender "wired".
+function linkLabel(d) {
+  const p = d.via && byMac()[d.via];
+  if (p) return `Through ${p.name}`;
+  return d.indirect ? "Probably through an extender" : connLabel(d.conn);
+}
+const active = () => S.state.devices.filter((d) => !d.retired);
+const macNow = (d) => d.active_mac || d.mac;
+const GONE_DAYS = 14;
+const isGone = (d) => !d.online && !d.retired && !d.is_router && Date.now() / 1000 - (d.last_seen || d.first_seen) > GONE_DAYS * 86400;
+const ROOMS = ["Living room", "Kitchen", "Bedroom", "Bathroom", "Office", "Hall", "Garage", "Garden", "Loft"];
+const used = (k) => [...new Set(S.state.devices.map((d) => d[k]).filter(Boolean))].sort((a, b) => a.localeCompare(b));
 
 // ------------------------------------------------------------------ API
 async function api(path, body) {
@@ -102,7 +115,7 @@ function setPill(cls, text) {
 function render() {
   const st = S.state;
   if (!st) return;
-  const devs = st.devices;
+  const devs = active();
   const on = devs.filter((d) => d.online).length;
   const r = st.router;
   $("#sub").textContent = `${r.model ? "ASUS " + r.model : "ASUS router"} · ${on} online · ${devs.length} known`;
@@ -114,6 +127,7 @@ function render() {
   $("#review-badge").hidden = !unrev;
   $("#review-badge").textContent = unrev;
   renderBanners();
+  renderChoices();
   if (S.view === "map") renderMap();
   if (S.view === "devices") renderDevices();
   if (S.view === "review") renderReview();
@@ -151,7 +165,10 @@ document.addEventListener("click", async (e) => {
     if (act === "resume") await api("/api/router", { action: "resume" });
     if (act === "pause") await api("/api/router", { action: "pause", minutes: 15 });
     if (act === "scan") await api("/api/router", { action: "scan" });
-    if (act === "approve") await api(`/api/device/${b.dataset.mac}`, { approved: true });
+    if (act === "keep") await saveDraft(b.dataset.mac);
+    if (act === "same") await api(`/api/device/${b.dataset.mac}/merge`, { into: b.dataset.into });
+    if (act === "retire") await api(`/api/device/${b.dataset.mac}`, { retired: true });
+    if (act === "older") await loadOlder();
     if (act === "approve-all" && confirm("Approve every device in the review list?")) await api("/api/approve-all", {});
   } catch (err) { alert(err.message); }
   b.disabled = false;
@@ -191,11 +208,13 @@ const BANDS = [
   { cls: "b-5", label: "5 GHz", test: (k) => k.startsWith("5") },
   { cls: "b-6", label: "6 GHz", test: (k) => k.startsWith("6") },
   { cls: "b-mesh", label: "AiMesh", test: (k) => k.startsWith("mesh:") },
+  { cls: "b-via", label: "Extender / powerline", test: (k) => k.startsWith("via:") },
 ];
 const bandOf = (k) => BANDS.find((b) => b.test(k || "")) || { cls: "b-other", label: "Other" };
 const SPARK = { wan: "#38bdf8", wired: "#94a3b8", "2.4 GHz": "#fbbf24", "5 GHz": "#a78bfa", "5 GHz-2": "#a78bfa", "6 GHz": "#f472b6", "6 GHz-2": "#f472b6" };
 
 function hubOf(d, macs) {
+  if (d.via && macs[d.via]) return `via:${d.via}`;
   if (d.mesh_parent && macs[d.mesh_parent]) return `mesh:${d.mesh_parent}`;
   return d.conn || "unknown";
 }
@@ -206,17 +225,22 @@ function labelLines() {
 
 function layout() {
   const st = S.state, macs = byMac();
-  const devs = st.devices.filter((d) => !d.is_router && (S.showOffline || d.online) && !S.hidden.has(d.group));
+  const devs = active().filter((d) => !d.is_router && (S.showOffline || d.online) && !S.hidden.has(d.group));
   const meshNodes = st.devices.filter((d) => d.mesh_node && (S.showOffline || d.online));
   const hubs = new Map();
   for (const m of meshNodes) hubs.set(`mesh:${m.mac}`, { key: `mesh:${m.mac}`, dev: m, items: [] });
+  // extenders and powerline adapters that other visible devices connect through get a branch of their own
   for (const d of devs) {
-    if (d.mesh_node) continue;
+    const p = d.via && macs[d.via];
+    if (p && !p.mesh_node && !hubs.has(`via:${p.mac}`)) hubs.set(`via:${p.mac}`, { key: `via:${p.mac}`, dev: p, items: [] });
+  }
+  for (const d of devs) {
+    if (d.mesh_node || hubs.has(`via:${d.mac}`)) continue;
     const k = hubOf(d, macs);
     if (!hubs.has(k)) hubs.set(k, { key: k, items: [] });
     hubs.get(k).items.push(d);
   }
-  const rank = (k) => (k.startsWith("mesh:") ? 50 : HUB_ORDER.includes(k) ? HUB_ORDER.indexOf(k) : 90);
+  const rank = (k) => (k.startsWith("mesh:") ? 50 : k.startsWith("via:") ? 60 : HUB_ORDER.includes(k) ? HUB_ORDER.indexOf(k) : 90);
   const list = [...hubs.values()].filter((h) => h.items.length || h.dev).sort((a, b) => rank(a.key) - rank(b.key));
   const gorder = st.groups.map((g) => g.id);
   for (const h of list) h.items.sort((a, b) => gorder.indexOf(a.group) - gorder.indexOf(b.group) || (a.name || "").localeCompare(b.name || ""));
@@ -265,7 +289,7 @@ function layout() {
 }
 
 const hubLabel = (h) => (h.dev ? h.dev.name : h.key === "wired" ? "Wired" : h.key === "unknown" ? "Not connected" : h.key);
-const hubIcon = (h) => (h.dev ? "mesh" : h.key === "wired" ? "wired" : h.key === "unknown" ? "question" : "wifi");
+const hubIcon = (h) => (h.dev ? (h.dev.mesh_node ? "mesh" : iconFor(h.dev)) : h.key === "wired" ? "wired" : h.key === "unknown" ? "question" : "wifi");
 
 function iconPath(k, x, y, s, cls, color) {
   return `<path class="ic ${cls || ""}" ${color ? `stroke="${esc(color)}"` : ""} d="${ICONS[k] || ICONS.question}" transform="translate(${(x - 12 * s).toFixed(1)} ${(y - 12 * s).toFixed(1)}) scale(${s})"/>`;
@@ -310,14 +334,14 @@ function renderMap() {
   parts.push(`<path class="flow down" id="fl-wan-d" d="M-4 -215 L-4 -60"/><path class="flow up" id="fl-wan-u" d="M4 -215 L4 -60"/>`);
   for (const h of L.hubs) {
     const band = bandOf(h.key), hk = esc(h.key);
-    const wifi = band.cls !== "b-wired" && band.cls !== "b-mesh";
+    const wifi = band.cls !== "b-wired" && band.cls !== "b-mesh" && band.cls !== "b-via";
     parts.push(`<line class="link ${band.cls} ${wifi ? "wifi" : ""}" data-hub="${hk}" x1="0" y1="0" x2="${h.x.toFixed(1)}" y2="${h.y.toFixed(1)}" stroke-width="2.5"/>`);
     parts.push(`<path class="flow down ${band.cls}" data-hub="${hk}" data-flow="hub:${hk}:d" d="M0 0 L${h.x.toFixed(1)} ${h.y.toFixed(1)}"/>`);
     parts.push(`<path class="flow up ${band.cls}" data-hub="${hk}" data-flow="hub:${hk}:u" d="M0 0 L${h.x.toFixed(1)} ${h.y.toFixed(1)}"/>`);
     for (const d of h.items) {
       // under a mesh node, colour the last hop by how the device connects to that node
-      const db = h.dev ? bandOf(d.conn) : band;
-      const dwifi = db.cls !== "b-wired" && db.cls !== "b-other";
+      const db = h.key.startsWith("mesh:") ? bandOf(d.conn) : band;
+      const dwifi = db.cls !== "b-wired" && db.cls !== "b-other" && db.cls !== "b-via";
       parts.push(`<line class="link thin ${db.cls} ${dwifi ? "wifi" : ""} ${d.online ? "" : "offline"}" data-hub="${hk}" data-dev="${d.mac}" x1="${h.x.toFixed(1)}" y1="${h.y.toFixed(1)}" x2="${d._x.toFixed(1)}" y2="${d._y.toFixed(1)}" stroke-width="1.3"/>`);
       parts.push(`<path class="flow down ${db.cls}" data-hub="${hk}" data-dev="${d.mac}" data-flow="dev:${d.mac}:d" d="M${h.x.toFixed(1)} ${h.y.toFixed(1)} L${d._x.toFixed(1)} ${d._y.toFixed(1)}"/>`);
     }
@@ -330,7 +354,7 @@ function renderMap() {
       const below = Math.sin(ang) > -0.35;
       const lines = [];
       if (S.labels) lines.push({ text: trunc(d.name, 18), cls: "name" });
-      if (S.ips && d.ip) lines.push({ text: d.ip, cls: "ip" });
+      if (S.ips && d.ip) lines.push({ text: d.ip, cls: d.other_net ? "ip other" : "ip" });
       if (!d.online) lines.push({ text: d.last_seen ? `offline · ${ago(d.last_seen)}` : "offline", cls: "sm" });
       else if (S.traffic) lines.push({ text: "", cls: "sm", attrs: `data-rate="${d.mac}"` });
       parts.push(`<g class="node ${d.online ? "" : "offline"} ${S.sel === d.mac ? "sel" : ""}" data-mac="${d.mac}" data-hub="${esc(h.key)}" data-dev="${d.mac}">
@@ -425,12 +449,13 @@ $("#map-toggles").addEventListener("click", (e) => {
 
 function renderMapKey(L) {
   const seen = new Set(L.hubs.map((h) => bandOf(h.key).cls));
-  for (const h of L.hubs) if (h.dev) for (const d of h.items) seen.add(bandOf(d.conn).cls);
+  for (const h of L.hubs) if (h.key.startsWith("mesh:")) for (const d of h.items) seen.add(bandOf(d.conn).cls);
   const st = S.state;
   const items = BANDS.filter((b) => seen.has(b.cls)).map((b) =>
-    `<span class="k"><svg viewBox="0 0 22 8"><line class="link ${b.cls} ${b.cls === "b-wired" || b.cls === "b-mesh" ? "" : "wifi"}" x1="1" y1="4" x2="21" y2="4" stroke-width="2"/></svg>${esc(b.label)}</span>`);
-  if (st.devices.some((d) => !d.approved)) items.push(`<span class="k"><i class="unrev-k"></i>Needs review</span>`);
-  if (S.showOffline && st.devices.some((d) => !d.online)) items.push(`<span class="k"><i class="off-k"></i>Offline</span>`);
+    `<span class="k"><svg viewBox="0 0 22 8"><line class="link ${b.cls} ${["b-wired", "b-mesh", "b-via"].includes(b.cls) ? "" : "wifi"}" x1="1" y1="4" x2="21" y2="4" stroke-width="2"/></svg>${esc(b.label)}</span>`);
+  if (st.devices.some((d) => d.other_net && d.online && !d.retired)) items.push(`<span class="k"><b class="other-k">IP</b>Other network (guest or IoT)</span>`);
+  if (active().some((d) => !d.approved)) items.push(`<span class="k"><i class="unrev-k"></i>Needs review</span>`);
+  if (S.showOffline && active().some((d) => !d.online)) items.push(`<span class="k"><i class="off-k"></i>Offline</span>`);
   items.push(`<span class="k hint-k">Point at a device to trace its path</span>`);
   $("#map-key").innerHTML = items.join("");
 }
@@ -438,7 +463,7 @@ function renderMapKey(L) {
 function renderLegend() {
   const st = S.state;
   const counts = {};
-  for (const d of st.devices) if (S.showOffline || d.online) counts[d.group] = (counts[d.group] || 0) + 1;
+  for (const d of active()) if (S.showOffline || d.online) counts[d.group] = (counts[d.group] || 0) + 1;
   $("#map-legend").innerHTML = st.groups.filter((g) => counts[g.id]).map((g) =>
     `<span class="chip ${S.hidden.has(g.id) ? "off" : ""}" data-g="${g.id}"><i data-c="${g.color}"></i>${esc(g.label)} ${counts[g.id]}</span>`).join("");
   $$("#map-legend .chip i").forEach((i) => (i.style.background = i.dataset.c));
@@ -483,7 +508,7 @@ function applyLive() {
   const macs = byMac();
   for (const h of S.layout.hubs) {
     let r = ifs[h.key];
-    if (!r && h.key.startsWith("mesh:")) {
+    if (!r && h.dev) {
       r = { down: 0, up: 0 };
       for (const d of h.items) { r.down += dv[d.mac]?.down || 0; r.up += dv[d.mac]?.up || 0; }
       if (!Object.keys(dv).length) r = null;
@@ -601,30 +626,38 @@ window.addEventListener("resize", () => { if (S.view === "map" && S.layout) { fi
 function devRow(d, extra = "") {
   const g = groupInfo(d.group);
   const kind = d.auto?.kind || "";
-  const bits = [kind && esc(kind), d.ip && esc(d.ip), esc(connLabel(d.conn))].filter(Boolean).join(" · ");
+  const who = [d.owner, d.room].filter(Boolean).map(esc).join(", ");
+  const bits = [who && `<b>${who}</b>`, kind && esc(kind), d.ip && esc(d.ip), esc(linkLabel(d))].filter(Boolean).join(" · ");
   const r = S.live?.devices?.[d.mac];
   const rate = r && mbps(r.down + r.up) >= 0.05 ? `${fmtRate(r.down + r.up)} Mbps<br>` : "";
   return `<div class="dev" data-open="${d.mac}">
     <span class="ico" data-c="${g.color}">${svgIcon(iconFor(d), g.color)}</span>
-    <div class="main"><div class="n">${esc(d.name)}${d.approved ? "" : '<span class="tag warn">new</span>'}${d.random_mac ? '<span class="tag">private MAC</span>' : ""}${extra}</div>
+    <div class="main"><div class="n">${esc(d.name)}${d.retired ? '<span class="tag">retired</span>' : d.approved ? "" : '<span class="tag warn">new</span>'}${netTag(d)}${d.random_mac ? '<span class="tag">private MAC</span>' : ""}${extra}</div>
     <div class="d">${bits}</div></div>
     <div class="r">${rate}<span class="dot ${d.online ? "on" : ""}"></span> ${d.online ? "online" : esc(ago(d.last_seen))}</div></div>`;
 }
 
+const netTag = (d) => (d.other_net ? `<span class="tag net">${d.guest ? "guest network" : "other network"}</span>` : "");
+
 function matches(d, q) {
   if (!q) return true;
-  const hay = [d.name, d.ip, d.mac, d.vendor, d.model, d.auto?.kind, d.label, d.notes, groupInfo(d.group).label].join(" ").toLowerCase();
+  const hay = [d.name, d.owner, d.room, d.ip, d.mac, d.active_mac, d.vendor, d.model, d.auto?.kind, d.label, d.notes, groupInfo(d.group).label].join(" ").toLowerCase();
   return q.toLowerCase().split(/\s+/).every((w) => hay.includes(w));
 }
 
 function renderDevices() {
   const st = S.state, q = $("#search").value.trim();
-  let devs = st.devices.filter((d) => matches(d, q));
+  const retired = S.devFilter === "retired";
+  let devs = st.devices.filter((d) => !!d.retired === retired && matches(d, q));
   if (S.devFilter === "online") devs = devs.filter((d) => d.online);
   if (S.devFilter === "new") devs = devs.filter((d) => !d.approved);
   $("#dev-count").textContent = `${devs.length} device${devs.length === 1 ? "" : "s"}`;
-  const html = st.groups.map((g) => {
-    const list = devs.filter((d) => d.group === g.id).sort((a, b) => (b.online - a.online) || (a.name || "").localeCompare(b.name || ""));
+  const by = S.groupBy;
+  const sections = by === "type" ? st.groups.map((g) => ({ ...g, has: (d) => d.group === g.id }))
+    : [...used(by).map((v) => ({ label: v, color: "#38bdf8", has: (d) => d[by] === v })),
+      { label: by === "room" ? "No room yet" : "No owner yet", color: "#94a3b8", has: (d) => !d[by] }];
+  const html = sections.map((g) => {
+    const list = devs.filter(g.has).sort((a, b) => (b.online - a.online) || (a.name || "").localeCompare(b.name || ""));
     if (!list.length) return "";
     return `<div class="card group"><div class="group-h"><i data-c="${g.color}"></i><b>${esc(g.label)}</b><span>${list.length}</span></div>
       ${list.map((d) => devRow(d)).join("")}</div>`;
@@ -643,34 +676,132 @@ $("#dev-filter").addEventListener("click", (e) => {
   $$("#dev-filter button").forEach((x) => x.classList.toggle("on", x === b));
   renderDevices();
 });
+$("#dev-group").addEventListener("click", (e) => {
+  const b = e.target.closest("button"); if (!b) return;
+  setGroupBy(b.dataset.g);
+  renderDevices();
+});
+function setGroupBy(g) {
+  S.groupBy = ["type", "room", "owner"].includes(g) ? g : "type";
+  $$("#dev-group button").forEach((x) => x.classList.toggle("on", x.dataset.g === S.groupBy));
+  try { localStorage.setItem("groupBy", S.groupBy); } catch (e) { /* private mode */ }
+}
 document.addEventListener("click", (e) => {
   const r = e.target.closest("[data-open]");
   if (r && !e.target.closest("[data-act]")) openSheet(r.dataset.open);
 });
 
 // ------------------------------------------------------------------ REVIEW
+// What is typed but not saved yet lives in S.drafts, so the 15-second refresh never loses it.
+const draft = (d) => ({ label: d.label || "", owner: d.owner || "", room: d.room || "", ...S.drafts[d.mac] });
+
+function nameIdeas(d) {
+  const v = draft(d), noun = d.noun || "device";
+  const lower = /^i[A-Z]|^[A-Z]{2}/.test(noun) ? noun : noun[0].toLowerCase() + noun.slice(1);
+  const own = v.owner.trim() && `${v.owner.trim()}'s ${lower}`;
+  const room = v.room.trim() && `${v.room.trim()} ${lower}`;
+  return [...new Set([own, room, ...(d.suggest || [])].filter((n) => n && n !== v.label.trim()))].slice(0, 4);
+}
+const ideaChips = (d) => nameIdeas(d).map((n) => `<button class="idea" data-idea="${esc(n)}">${esc(n)}</button>`).join("");
+
+function reviewCard(d) {
+  const g = groupInfo(d.group), v = draft(d), macs = byMac(), o = macs[d.maybe_same];
+  const same = o && !d.approved ? `<div class="same">Probably <b>${esc(o.name)}</b> (last seen ${esc(ago(o.last_seen))}) with a new private MAC.
+    <button class="btn small" data-act="same" data-mac="${d.mac}" data-into="${o.mac}">Yes, same device</button></div>` : "";
+  const facts = [d.vendor || (d.random_mac ? "Private (random) MAC" : "Unknown vendor"), d.model, d.ip, macNow(d), linkLabel(d)];
+  const field = (k, ph, list) => `<input type="text" data-f="${k}" value="${esc(v[k])}" placeholder="${esc(ph)}" aria-label="${k === "label" ? "Name" : k === "owner" ? "Owner" : "Room"}" ${list ? `list="${list}"` : ""} maxlength="${k === "label" ? 80 : 40}" autocomplete="off">`;
+  return `<div class="rev" data-rev="${d.mac}"><span class="ico" data-c="${g.color}">${svgIcon(iconFor(d), g.color)}</span>
+    <div class="main"><div class="n click" data-open="${d.mac}"><b>${esc(d.name)}</b> <span class="tag">${esc(d.auto?.kind || g.label)}</span>${netTag(d)}</div>
+    <div class="hint">${esc(facts.filter(Boolean).join(" · "))}</div>
+    <div class="hint">First seen ${esc(when(d.first_seen))} · ${d.online ? "online now" : "last seen " + esc(ago(d.last_seen))}</div>${same}
+    <div class="quick">${field("label", `Name (now “${d.name}”)`)}${field("owner", "Owner", "owners")}${field("room", "Room", "rooms")}
+      <button class="btn small ${d.approved ? "" : "primary"}" data-act="keep" data-mac="${d.mac}">${d.approved ? "Save" : "Approve"}</button></div>
+    <div class="ideas">${ideaChips(d)}</div></div></div>`;
+}
+
+async function saveDraft(mac) {
+  const d = byMac()[mac], v = draft(d);
+  // saving without typing a name means "this name is fine", so it stops asking
+  await api(`/api/device/${mac}`, { ...v, label: v.label.trim() || (d.approved ? d.name : ""), approved: true });
+  delete S.drafts[mac];
+}
+
 function renderReview() {
-  const devs = S.state.devices.filter((d) => !d.approved).sort((a, b) => b.first_seen - a.first_seen);
-  const macs = byMac();
-  $("#approve-all").hidden = devs.length < 2;
+  // don't rebuild the list under someone's cursor
+  if ($("#view-review").contains(document.activeElement) && document.activeElement.matches("input")) return;
+  const all = active();
+  const fresh = all.filter((d) => !d.approved).sort((a, b) => b.first_seen - a.first_seen);
+  const gone = all.filter((d) => d.approved && isGone(d)).sort((a, b) => a.last_seen - b.last_seen);
+  const poor = all.filter((d) => d.approved && d.poor_name && !isGone(d)).sort((a, b) => b.online - a.online || a.name.localeCompare(b.name));
+  $("#approve-all").hidden = fresh.length < 2;
   $("#approve-all").dataset.act = "approve-all";
-  $("#review-list").innerHTML = devs.length ? devs.map((d) => {
-    const g = groupInfo(d.group);
-    const same = d.maybe_same && macs[d.maybe_same] ? `<div class="d">Possibly the same device as <b>${esc(macs[d.maybe_same].name)}</b> with a new private MAC</div>` : "";
+  $("#review-list").innerHTML = fresh.length ? fresh.map(reviewCard).join("")
+    : `<div class="empty">Nothing to review. Every device on the network has been approved.</div>`;
+  $("#names-card").hidden = !poor.length;
+  $("#names-count").textContent = poor.length;
+  $("#names-list").innerHTML = poor.map(reviewCard).join("");
+  $("#gone-card").hidden = !gone.length;
+  $("#gone-list").innerHTML = gone.map((d) => {
+    const g = groupInfo(d.group), now = d.ip && all.find((o) => o.online && o.ip === d.ip);
     return `<div class="rev"><span class="ico" data-c="${g.color}">${svgIcon(iconFor(d), g.color)}</span>
-      <div class="main" data-open="${d.mac}"><div class="n"><b>${esc(d.name)}</b> <span class="tag">${esc(g.label)}</span> <span class="tag ${d.auto?.confidence === "high" ? "good" : d.auto?.confidence === "low" ? "warn" : ""}">${esc(d.auto?.confidence || "")}</span></div>
-      <div class="hint">${esc([d.vendor || (d.random_mac ? "Private (random) MAC" : "Unknown vendor"), d.ip, d.mac].filter(Boolean).join(" · "))}</div>
-      <div class="hint">First seen ${esc(when(d.first_seen))} · ${d.online ? "online now" : "last seen " + esc(ago(d.last_seen))}</div>${same}</div>
-      <button class="btn small" data-act="approve" data-mac="${d.mac}">Approve</button></div>`;
-  }).join("") : `<div class="empty">Nothing to review. Every device on the network has been approved.</div>`;
-  paintVars($("#review-list"));
+      <div class="main click" data-open="${d.mac}"><div class="n"><b>${esc(d.name)}</b></div>
+      <div class="hint">Last seen ${esc(ago(d.last_seen))}${now ? ` · its address ${esc(d.ip)} is now used by ${esc(now.name)}` : ""}</div></div>
+      <button class="btn small" data-act="retire" data-mac="${d.mac}">Retire</button></div>`;
+  }).join("");
+  paintVars($("#view-review"));
+}
+$("#view-review").addEventListener("input", (e) => {
+  const mac = e.target.closest("[data-rev]")?.dataset.rev;
+  if (!mac || !e.target.dataset.f) return;
+  (S.drafts[mac] ||= {})[e.target.dataset.f] = e.target.value;
+  $(".ideas", e.target.closest("[data-rev]")).innerHTML = ideaChips(byMac()[mac]);
+});
+$("#view-review").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" || !e.target.matches("input[data-f]")) return;
+  const row = e.target.closest("[data-rev]");
+  e.target.blur();
+  $("[data-act=keep]", row).click();
+});
+$("#view-review").addEventListener("click", (e) => {
+  const c = e.target.closest("[data-idea]");
+  if (!c) return;
+  const row = c.closest("[data-rev]"), mac = row.dataset.rev;
+  (S.drafts[mac] ||= {}).label = c.dataset.idea;
+  $("[data-f=label]", row).value = c.dataset.idea;
+  $(".ideas", row).innerHTML = ideaChips(byMac()[mac]);
+});
+
+// choices offered while typing an owner or a room
+let choicesKey = "";
+function renderChoices() {
+  const owners = used("owner"), rooms = [...new Set([...used("room"), ...ROOMS])];
+  const key = JSON.stringify([owners, rooms]);
+  if (key === choicesKey) return;
+  choicesKey = key;
+  const opts = (l) => l.map((v) => `<option value="${esc(v)}"></option>`).join("");
+  $("#owners").innerHTML = opts(owners);
+  $("#rooms").innerHTML = opts(rooms);
 }
 
 // ------------------------------------------------------------------ ACTIVITY
-const IMPORTANT = new Set(["new", "ip", "cert", "approved", "forgot", "baseline"]);
+const PAGE = 150;
+function shownEvents() {
+  const latest = S.state.events[S.evFilter], older = S.older[S.evFilter];
+  const last = latest.length ? latest[latest.length - 1].id : Infinity;
+  return [...latest, ...older.filter((e) => e.id < last)];
+}
+async function loadOlder() {
+  const f = S.evFilter, shown = shownEvents();
+  const j = await api(`/api/events?filter=${f}&before=${shown[shown.length - 1].id}`);
+  // keep what is on screen too: new events push the latest page along
+  S.older[f] = [...shown, ...j.events];
+  S.olderDone[f] = j.events.length < PAGE;
+}
 function renderEvents() {
   const macs = byMac();
-  const evs = S.state.events.filter((e) => S.evFilter === "all" || IMPORTANT.has(e.kind));
+  const evs = shownEvents();
+  const f = S.evFilter;
+  $("#older").hidden = S.olderDone[f] ?? S.state.events[f].length < PAGE;
   $("#events").innerHTML = evs.length ? evs.map((e) => `<div class="ev"><time>${esc(when(e.ts))}</time><span class="k ${esc(e.kind)}"></span>
     <span class="t ${e.mac && macs[e.mac] ? "click" : ""}" ${e.mac && macs[e.mac] ? `data-open="${e.mac}"` : ""}>${esc(e.text)}</span></div>`).join("")
     : `<div class="empty">Nothing yet.</div>`;
@@ -747,6 +878,15 @@ $("#sh-close").onclick = closeSheet;
 $("#sheet-bg").onclick = closeSheet;
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeSheet(); });
 
+// Anything that can have devices behind it. Network gear first.
+function parents(d) {
+  return active().filter((p) => p.mac !== d.mac && !p.is_router && !p.via && (p.group === "network" || p.mac === d.via));
+}
+function mergeTargets(d) {
+  return S.state.devices.filter((o) => o.mac !== d.mac && !o.is_router && !o.mesh_node)
+    .sort((a, b) => (b.group === d.group) - (a.group === d.group) || a.name.localeCompare(b.name));
+}
+
 function renderSheet(d) {
   const st = S.state, sig = d.signals || {}, md = sig.mdns || {}, sd = sig.ssdp || {};
   const auto = d.auto || {};
@@ -758,18 +898,25 @@ function renderSheet(d) {
     .filter(([, v]) => v).map(([k, v]) => `${esc(v)} <span class="tag">${k}</span>`).join("<br>");
   $("#sh-body").innerHTML = `
     <div class="form-row"><label for="f-label">Name</label><input type="text" id="f-label" value="${esc(d.label || "")}" placeholder="${esc(d.name)}" maxlength="80"></div>
+    <div class="two">
+      <div class="form-row"><label for="f-owner">Owner</label><input type="text" id="f-owner" list="owners" value="${esc(d.owner || "")}" placeholder="Whose is it?" maxlength="40" autocomplete="off"></div>
+      <div class="form-row"><label for="f-room">Room</label><input type="text" id="f-room" list="rooms" value="${esc(d.room || "")}" placeholder="Where is it?" maxlength="40" autocomplete="off"></div>
+    </div>
     <div class="form-row"><label for="f-group">Group</label><select id="f-group">${opts.join("")}</select></div>
-    <div class="form-row"><label for="f-notes">Notes</label><textarea id="f-notes" placeholder="Owner, location, asset tag…">${esc(d.notes || "")}</textarea></div>
+    ${d.is_router || d.mesh_node ? "" : `<div class="form-row"><label for="f-via">Connected through</label><select id="f-via">
+      <option value="">The router directly</option>${parents(d).map((p) => `<option value="${p.mac}" ${d.via === p.mac ? "selected" : ""}>${esc(p.name)} (${esc(p.ip || p.mac)})</option>`).join("")}</select>
+      ${d.indirect ? '<div class="hint">The router says “wired”, but this kind of device only has Wi-Fi. It is probably on an extender or powerline adapter: choose which one.</div>' : ""}</div>`}
+    <div class="form-row"><label for="f-notes">Notes</label><textarea id="f-notes" placeholder="Anything worth remembering…">${esc(d.notes || "")}</textarea></div>
     <div class="form-row"><label class="toggle"><input type="checkbox" id="f-approved" ${d.approved ? "checked" : ""}> Approved (I know this device)</label></div>
     <div class="actions"><button class="btn primary" id="f-save">Save</button><span class="hint" id="f-msg"></span></div>
 
     <h3>Details</h3><dl class="kv">
       ${kv("Status", d.online ? '<span class="tag good">online</span>' : `offline · last seen ${esc(when(d.last_seen))}`)}
-      ${kv("IP address", esc(d.ip || "–"))}
-      ${kv("MAC", `<span class="mono">${esc(d.mac)}</span>${d.random_mac ? ' <span class="tag">private / random</span>' : ""}`)}
+      ${kv("IP address", esc(d.ip || "–") + netTag(d))}
+      ${kv("MAC", `<span class="mono">${esc(macNow(d))}</span>${d.random_mac ? ' <span class="tag">private / random</span>' : ""}`)}
       ${kv("Vendor", esc(d.vendor || (d.random_mac ? "Hidden by a private MAC" : "Unknown")))}
       ${kv("Model", esc(d.model || ""))}
-      ${kv("Connection", esc(connLabel(d.conn)) + (d.mesh_parent ? ` via ${esc(byMac()[d.mesh_parent]?.name || d.mesh_parent)}` : ""))}
+      ${kv("Connection", esc(linkLabel(d)) + (d.mesh_parent ? ` via ${esc(byMac()[d.mesh_parent]?.name || d.mesh_parent)}` : ""))}
       ${kv("Signal", d.rssi ? `${d.rssi} dBm` : "")}
       ${kv("Link rate", d.link_tx ? `${d.link_tx} / ${d.link_rx ?? "–"} Mbps` : "")}
       ${kv("Traffic now", live ? `↓ ${fmtRate(live.down)} · ↑ ${fmtRate(live.up)} Mbps` : "")}
@@ -799,12 +946,22 @@ function renderSheet(d) {
     <h3>History</h3>
     ${(d.events || []).map((e) => `<div class="ev"><time>${esc(when(e.ts))}</time><span class="k ${esc(e.kind)}"></span><span class="t">${esc(e.text)}</span></div>`).join("") || '<div class="hint">–</div>'}
 
-    ${d.is_router ? "" : `<div class="actions"><button class="btn danger small" id="f-forget">Remove from inventory</button></div>`}`;
+    ${d.is_router ? "" : `<h3>Same device?</h3>
+    <div class="hint">Phones sometimes return with a new private MAC, and laptops have separate Wi-Fi and wired cards. Merging keeps one entry with both histories. You can split it again.</div>
+    ${(d.merged || []).map((m) => `<div class="merged"><span class="mono">${esc(m.mac)}</span> <span class="hint">${esc(m.name || "")}</span><button class="btn small" data-split="${m.mac}">Split</button></div>`).join("")}
+    ${d.is_self || d.mesh_node ? "" : `<div class="row merge-row"><select id="f-into" aria-label="Merge into"><option value="">Merge into…</option>${mergeTargets(d).map((o) =>
+      `<option value="${o.mac}">${esc(o.name)} (${esc(o.ip || "")}, ${o.online ? "online" : esc(ago(o.last_seen))})</option>`).join("")}</select>
+      <button class="btn small" id="f-merge">Merge</button></div>`}
+    <h3>No longer in use?</h3>
+    <div class="hint">${d.retired ? "Retired: hidden from the lists and the map, with its history kept." : "Retiring hides a device but keeps its details and history. If it ever comes back, you get an alert."}</div>
+    <div class="actions">${d.retired ? '<button class="btn small" id="f-retire">Bring back</button>' : `<button class="btn small" id="f-retire" ${d.online ? "disabled" : ""}>Retire</button>`}
+      <button class="btn danger small" id="f-forget">Remove from inventory</button></div>`}`;
 
   $("#f-save").onclick = async () => {
     const g = $("#f-group").value;
     try {
       const nd = await api(`/api/device/${d.mac}`, {
+        owner: $("#f-owner").value, room: $("#f-room").value, ...($("#f-via") ? { via: $("#f-via").value } : {}),
         label: $("#f-label").value, group: g === "auto" ? null : g,
         notes: $("#f-notes").value, approved: $("#f-approved").checked,
       });
@@ -819,6 +976,20 @@ function renderSheet(d) {
     try { await api(`/api/device/${d.mac}/probe`, {}); renderSheet(await api(`/api/device/${d.mac}`)); }
     catch (err) { alert(err.message); }
   };
+  const act = async (path, body, next) => {
+    try {
+      const nd = await api(path, body);
+      delete S.drafts[d.mac];
+      await loadState(true);
+      if (next) openSheet(next); else { renderSheet(nd); refreshSheetHeader(); }
+    } catch (err) { alert(err.message); }
+  };
+  if ($("#f-merge")) $("#f-merge").onclick = () => {
+    const into = $("#f-into").value, o = byMac()[into];
+    if (o && confirm(`Merge ${d.name} into ${o.name}? One entry stays, called ${o.name}.`)) act(`/api/device/${d.mac}/merge`, { into }, into);
+  };
+  $$("[data-split]", $("#sh-body")).forEach((b) => (b.onclick = () => act(`/api/device/${d.mac}/split`, { mac: b.dataset.split })));
+  if ($("#f-retire")) $("#f-retire").onclick = () => act(`/api/device/${d.mac}`, { retired: !d.retired });
   const f = $("#f-forget");
   if (f) f.onclick = async () => {
     if (!confirm(`Remove ${d.name} from the inventory? If it is still on the network it will come back as a new device.`)) return;
@@ -838,6 +1009,7 @@ function startLive() {
 (async () => {
   let v = "map";
   try { v = localStorage.getItem("view") || "map"; } catch (e) { /* ignore */ }
+  try { setGroupBy(localStorage.getItem("groupBy")); } catch (e) { /* ignore */ }
   await loadState(true);
   showView(["map", "devices", "review", "activity", "router"].includes(v) ? v : "map");
   startLive();

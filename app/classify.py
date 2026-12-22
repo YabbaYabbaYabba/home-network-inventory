@@ -55,6 +55,17 @@ CHIP_VENDORS = (r"espressif|tuya|hangzhou tuya|bouffalo|beken|winner ?micro|sili
                 r"shanghai high-flying|realtek semiconductor|azurewave|murata|hon hai|universal global|"
                 r"chongqing fugui|lumi united|qingdao intelligent|amlogic")
 
+# TP-Link makes both network gear and smart-home devices; the Kasa / Tapo model number tells them apart.
+KASA_BULB = r"(?<![a-z0-9])(kl\d{2,3}[a-z]?|l[4-9]\d{2}[a-z]?)(?![a-z0-9])"
+KASA_PLUG = r"(?<![a-z0-9])(hs1\d{2}|hs300|kp\d{3}[a-z]?|ep\d{2,3}[a-z]?|p[1-3]\d{2}[a-z]?)(?![a-z0-9])"
+KASA_OTHER = r"(?<![a-z0-9])(hs2\d{2}|ks\d{3}[a-z]?|es\d{2}[a-z]?|s[2-5]\d{2}[a-z]?|t[13]\d{2}|h[1-2]\d{2})(?![a-z0-9])"
+KASA_CAMERA = r"(?<![a-z0-9])(kc\d{3}|c[1-7]\d{2}[a-z]?|d[12]\d{2})(?![a-z0-9])"
+
+
+def _kasa(c: Ctx, pattern: str) -> bool:
+    return _has(r"tp-?link", c.vendor) and _has(pattern, c.names)
+
+
 # (group, points, test, why, kind)
 RULES = [
     # --- network gear
@@ -169,7 +180,12 @@ RULES = [
     ("cameras", 50, lambda c: _has(r"\b(nvr|ipcamera|networkcamera|camera)\b", c.ssdp),
      "Announces itself as a camera (UPnP)", "Camera"),
 
+    ("cameras", 75, lambda c: _kasa(c, KASA_CAMERA), "TP-Link Kasa/Tapo camera model number", "Camera"),
+
     # --- smart home & IoT
+    ("smarthome", 75, lambda c: _kasa(c, KASA_BULB), "TP-Link Kasa/Tapo bulb model number", "Smart bulb"),
+    ("smarthome", 75, lambda c: _kasa(c, KASA_PLUG), "TP-Link Kasa/Tapo plug model number", "Smart plug"),
+    ("smarthome", 75, lambda c: _kasa(c, KASA_OTHER), "TP-Link Kasa/Tapo model number", "Smart device"),
     ("smarthome", 80, lambda c: _svc(c, "_hue._tcp") or _has(r"signify|philips lighting", c.vendor),
      "Philips Hue", "Hue bridge"),
     ("smarthome", 80, lambda c: _svc(c, "_esphomelib._tcp"), "Runs ESPHome", "ESPHome device"),
@@ -228,6 +244,16 @@ def make_ctx(dev: dict) -> Ctx:
         printer_flag=bool(r.get("is_printer")),
         netbios=bool(sig.get("netbios")),
     )
+
+
+def wifi_only(dev: dict) -> bool:
+    """True for kinds of device that have no network socket (plugs, bulbs, ESP chips).
+
+    If the router calls one of these "wired", it is really on the Wi-Fi of an extender or powerline adapter.
+    """
+    c = make_ctx(dev)
+    return (_kasa(c, KASA_BULB) or _kasa(c, KASA_PLUG) or _has(r"espressif|tuya", c.vendor)
+            or _has(r"\b(smart-?plug|bulb|tasmota|sonoff)\b", c.names))
 
 
 def classify(dev: dict) -> dict:

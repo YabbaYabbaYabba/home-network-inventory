@@ -72,9 +72,19 @@
           <button data-f="online" class="on">Online</button>
           <button data-f="all">All</button>
           <button data-f="new">Unreviewed</button>
+          <button data-f="retired">Retired</button>
         </div>
       </div>
-      <div class="hint" id="dev-count"></div>
+      <div class="row between group-by">
+        <div class="hint" id="dev-count"></div>
+        <div class="row"><span class="hint">Group by</span>
+          <div class="seg small" id="dev-group">
+            <button data-g="type" class="on">Type</button>
+            <button data-g="room">Room</button>
+            <button data-g="owner">Owner</button>
+          </div>
+        </div>
+      </div>
     </div>
     <div id="device-groups"></div>
     <div class="row exports">
@@ -89,12 +99,22 @@
       <div class="row between">
         <div>
           <h2>Devices to review</h2>
-          <div class="hint">Approve devices you recognise. Anything new on the network lands here first.</div>
+          <div class="hint">Approve devices you recognise, and name them while you're at it. Anything new on the network lands here first.</div>
         </div>
         <button class="btn" id="approve-all">Approve all</button>
       </div>
     </div>
     <div class="card" id="review-list"></div>
+    <div class="card" id="names-card" hidden>
+      <h2>Could use a better name <span class="tag" id="names-count"></span></h2>
+      <div class="hint">These only show a maker or a generic name. Leave the name empty and save to keep it as it is.</div>
+      <div id="names-list"></div>
+    </div>
+    <div class="card" id="gone-card" hidden>
+      <h2>Not seen for two weeks</h2>
+      <div class="hint">Retire what you no longer use. It is hidden but kept, and you get an alert if it ever comes back.</div>
+      <div id="gone-list"></div>
+    </div>
   </section>
 
   <!-- ACTIVITY -->
@@ -108,6 +128,7 @@
         </div>
       </div>
       <div id="events"></div>
+      <div class="actions"><button class="btn small" id="older" data-act="older" hidden>Show older</button></div>
     </div>
   </section>
 
@@ -120,6 +141,9 @@
 
   <footer id="footer"></footer>
 </main>
+
+<datalist id="owners"></datalist>
+<datalist id="rooms"></datalist>
 
 <!-- device sheet -->
 <div class="sheet-bg" id="sheet-bg" hidden></div>

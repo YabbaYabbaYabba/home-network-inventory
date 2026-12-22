@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import csv
+import hashlib
 import hmac
 import io
 import json
@@ -19,7 +20,7 @@ from aiohttp import web
 from .asus import RouterError, fmt_fp
 from .classify import GROUPS, GROUP_IDS
 from .config import BASE, CFG
-from .inventory import Inventory
+from .inventory import IMPORTANT, Inventory
 from .store import Store
 
 STATIC = BASE / "static"
@@ -64,6 +65,8 @@ async def security(request: web.Request, handler):
     })
     if request.path.startswith("/api/"):
         resp.headers["Cache-Control"] = "no-store"
+    else:
+        resp.headers.setdefault("Cache-Control", "no-cache")  # keep a copy, but check it's current
     return resp
 
 
@@ -71,21 +74,26 @@ def inv(request: web.Request) -> Inventory:
     return request.app["inv"]
 
 
+EVENT_PAGE = 150
+EDITABLE = ("label", "group", "notes", "approved", "owner", "room", "via", "retired")
 PUBLIC_FIELDS = ("mac", "ip", "online", "first_seen", "last_seen", "vendor", "random_mac", "conn", "label",
                  "notes", "approved", "group_manual", "auto", "model", "name", "mesh_parent", "mesh_node",
-                 "is_router", "is_self", "maybe_same")
+                 "is_router", "is_self", "maybe_same", "owner", "room", "via", "retired", "active_mac",
+                 "poor_name", "suggest", "noun", "indirect")
 
 
 def device_json(i: Inventory, d: dict, full: bool = False) -> dict:
     out = {k: d.get(k) for k in PUBLIC_FIELDS}
     out["group"] = i.group_of(d)
+    out["other_net"] = i.other_network(d)
+    out["merged"] = [{"mac": m, "name": s.get("name")} for m, s in (d.get("merged") or {}).items()]
     r = (d.get("signals") or {}).get("router") or {}
     out.update(rssi=r.get("rssi"), link_tx=r.get("link_tx"), link_rx=r.get("link_rx"),
-               seen=d.get("seen") or {})
+               guest=bool(r.get("guest")), seen=d.get("seen") or {})
     if full:
         out["signals"] = d.get("signals") or {}
-        out["ips"] = i.store.ip_history(d["mac"])
-        out["events"] = i.store.events(30, d["mac"])
+        out["ips"] = i.store.ip_history(i.macs_of(d))
+        out["events"] = i.store.events(30, i.macs_of(d))
     return out
 
 
@@ -117,11 +125,21 @@ async def h_state(request: web.Request):
         "router": router_json(i),
         "scan": i.sstate,
         "baseline": i.baseline,
-        "events": i.store.events(150),
+        "events": {"all": i.store.events(EVENT_PAGE), "important": i.store.events(EVENT_PAGE, kinds=IMPORTANT)},
         "settings": {k: CFG[k] for k in ("scan_seconds", "clients_seconds", "offline_after", "port_probe",
                                          "mdns", "ssdp", "netbios", "device_traffic", "live_seconds")}
                     | {"alerts": bool(CFG["alert_webhook"])},
     })
+
+
+async def h_events(request: web.Request):
+    """Older activity, a page at a time."""
+    try:
+        before = int(request.query["before"])
+    except (KeyError, ValueError):
+        return web.json_response({"error": "before must be an event id"}, status=400)
+    kinds = IMPORTANT if request.query.get("filter") == "important" else None
+    return web.json_response({"events": inv(request).store.events(EVENT_PAGE, kinds=kinds, before=before)})
 
 
 async def h_device(request: web.Request):
@@ -148,7 +166,27 @@ async def h_update(request: web.Request):
     body = await _body(request)
     if "group" in body and body["group"] not in GROUP_IDS + [None, "", "auto"]:
         return web.json_response({"error": "Unknown group"}, status=400)
-    d = i.update_device(mac, {k: v for k, v in body.items() if k in ("label", "group", "notes", "approved")})
+    try:
+        d = i.update_device(mac, {k: v for k, v in body.items() if k in EDITABLE})
+    except ValueError as e:
+        return web.json_response({"error": str(e)}, status=400)
+    return web.json_response(device_json(i, d, full=True))
+
+
+async def h_merge(request: web.Request):
+    """merge: this device is really `into`. split: undo that for one address of this device."""
+    i = inv(request)
+    mac = request.match_info["mac"].upper()
+    if mac not in i.devices:
+        raise web.HTTPNotFound()
+    body = await _body(request)
+    try:
+        if request.match_info["action"] == "merge":
+            d = i.merge(mac, str(body.get("into") or "").upper())
+        else:
+            d = i.split(mac, str(body.get("mac") or "").upper())
+    except ValueError as e:
+        return web.json_response({"error": str(e)}, status=400)
     return web.json_response(device_json(i, d, full=True))
 
 
@@ -210,8 +248,8 @@ async def _scan_now(i: Inventory) -> None:
         i.notify()
 
 
-CSV_COLS = ["name", "group", "kind", "model", "ip", "mac", "random_mac", "vendor", "conn", "online",
-            "approved", "first_seen", "last_seen", "notes"]
+CSV_COLS = ["name", "owner", "room", "group", "kind", "model", "ip", "mac", "random_mac", "vendor", "conn", "online",
+            "approved", "retired", "first_seen", "last_seen", "notes"]
 
 
 async def h_export(request: web.Request):
@@ -251,8 +289,17 @@ async def h_debug(request: web.Request):
     return web.Response(text=text, content_type="text/plain")
 
 
-async def h_index(_):
-    return web.FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+def index_html() -> str:
+    """The page, with its script and styles tagged by content, so an update never runs with a browser's old copy."""
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    for name in ("app.js", "style.css"):
+        tag = hashlib.sha256((STATIC / name).read_bytes()).hexdigest()[:12]
+        html = html.replace(f'"/{name}"', f'"/{name}?v={tag}"')
+    return html
+
+
+async def h_index(request: web.Request):
+    return web.Response(text=request.app["index"], content_type="text/html", headers={"Cache-Control": "no-cache"})
 
 
 async def h_health(_):
@@ -273,12 +320,15 @@ def make_app() -> web.Application:
         log.warning("ROUTER_PASSWORD is not set; the router's client list and traffic won't be read.")
     app = web.Application(middlewares=[security], client_max_size=64 * 1024)
     app["inv"] = Inventory(Store(CFG["data"] / "inventory.db"), CFG)
+    app["index"] = index_html()
     r = app.router
     r.add_get("/", h_index)
     r.add_get("/healthz", h_health)
     r.add_get("/api/state", h_state)
     r.add_get("/api/live", h_live)
+    r.add_get("/api/events", h_events)
     r.add_get("/api/device/{mac}", h_device)
+    r.add_post("/api/device/{mac}/{action:merge|split}", h_merge)
     r.add_post("/api/device/{mac}", h_update)
     r.add_post("/api/device/{mac}/forget", h_forget)
     r.add_post("/api/device/{mac}/probe", h_probe)

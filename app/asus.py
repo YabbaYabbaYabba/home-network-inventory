@@ -122,6 +122,7 @@ def parse_clientlist(data: dict, model: str = "") -> list[dict]:
             "is_printer": str(c.get("isPrinter", "0")) == "1",
             "mesh_parent": (c.get("amesh_papMac") or "").upper() or None,
             "ssid": c.get("ssid") or None,
+            "guest": str(c.get("isGN") or "0") != "0",
         })
     return out
 

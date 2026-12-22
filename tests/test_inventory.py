@@ -8,6 +8,8 @@ import os
 import struct
 import sys
 import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -121,6 +123,10 @@ def test_classify_examples():
         (dev("", "", "5 GHz", mdns={"services": ["_hap._tcp"]}), "smarthome"),
         (dev("", "Apple, Inc.", "wired", mdns={"services": ["_airplay._tcp"], "txt": {"model": "AppleTV14,1"}}), "media"),
         (dev("mystery"), "unknown"),
+        (dev("KL50", "TP-LINK TECHNOLOGIES CO.,LTD.", "2.4 GHz"), "smarthome"),
+        (dev("P100", "TP-Link Corporation Limited"), "smarthome"),
+        (dev("Tapo_C200", "TP-Link Corporation Limited", "2.4 GHz"), "cameras"),
+        (dev("Archer-C80", "TP-LINK TECHNOLOGIES CO.,LTD."), "network"),
     ]
     for d, want in cases:
         got = classify(d)
@@ -222,7 +228,181 @@ def test_inventory_end_to_end():
             assert again.group_of(dd) == "computers" and dd["label"] == "Backup box"
             await inv.close()
             await again.close()
+            inv.store.db.close()
+            again.store.db.close()
     asyncio.run(_with_fake(body))
+
+
+# ---------------------------------------------------------------- owners, rooms, merging, retiring, restarts
+
+A, B, C = "DA:A1:19:00:00:01", "DA:A1:19:00:00:02", "00:11:22:00:00:03"
+
+
+@contextmanager
+def inventory():
+    from app.inventory import Inventory
+    from app.store import Store
+    cfg = {"router_url": "http://127.0.0.1:1", "router_user": "admin", "router_password": "pw",
+           "router_cert_sha256": "", "device_traffic": "auto", "scan": False, "alert_webhook": "", "subnet": ""}
+    with tempfile.TemporaryDirectory() as tmp:
+        stores = []
+
+        def start():
+            stores.append(Store(Path(tmp) / "t.db"))
+            inv = Inventory(stores[-1], cfg)
+            inv.info = {"lan_ipaddr": "192.168.50.1", "lan_netmask": "255.255.255.0"}
+            return inv
+        try:
+            yield start
+        finally:
+            for s in stores:
+                s.db.close()
+
+
+def see(inv, mac, ip, ts, name=None, conn="5 GHz"):
+    r = {"name": name, "conn": conn} if name else None
+    d = inv.observe(mac, ip, "router", ts, router=r)
+    inv.save(d)
+    return d
+
+
+def kinds(inv, kind):
+    return [e["text"] for e in inv.store.events(500, kinds=[kind])]
+
+
+def refused(fn, *a):
+    try:
+        fn(*a)
+    except ValueError:
+        return
+    raise AssertionError("should have been refused")
+
+
+def test_important_events_survive_a_busy_log():
+    with inventory() as start:
+        s = start().store
+        s.add_event("new", C, "New device")
+        for i in range(400):
+            s.add_event("online", C, str(i))
+        assert [e["text"] for e in s.events(150, kinds=["new"])] == ["New device"]
+        page = s.events(150)
+        older = s.events(150, before=page[-1]["id"])
+        assert older[0]["id"] == page[-1]["id"] - 1 and len(older) == 150
+
+
+def test_restart_is_one_line():
+    with inventory() as start:
+        inv = start()
+        now = time.time()
+        for m, ip, n in ((A, "192.168.50.2", "One"), (B, "192.168.50.3", "Two"), (C, "192.168.50.4", "Three")):
+            see(inv, m, ip, now - 9000, n)
+        inv.devices[B]["online"] = False
+        inv.save(inv.devices[B])
+        inv.store.set_meta("alive", str(now - 8 * 3600))
+        inv = start()
+        assert not any(d["online"] for d in inv.devices.values())
+        see(inv, A, "192.168.50.2", now)
+        see(inv, B, "192.168.50.3", now)
+        inv.finish_settling()
+        assert kinds(inv, "online") == []
+        (text,) = kinds(inv, "restart")
+        assert text == "Monitoring restarted after 8 h off. 2 online; joined meanwhile: Two; no longer seen: Three"
+        again = start()                       # Three is old news at the next restart
+        for m, ip in ((A, "192.168.50.2"), (B, "192.168.50.3")):
+            see(again, m, ip, now)
+        again.finish_settling()
+        assert kinds(again, "restart")[0].endswith("off. 2 online")
+        see(inv, C, "192.168.50.4", now + 1)  # after settling, it's normal news again
+        assert kinds(inv, "online") == ["Three came online"]
+
+
+def test_merge_follows_the_new_mac_and_splits_again():
+    with inventory() as start:
+        inv = start()
+        now = time.time()
+        see(inv, A, "192.168.50.2", now - 90000, "iPad")
+        inv.update_device(A, {"label": "Sam's iPad", "owner": "Sam", "approved": True})
+        inv.devices[A]["online"] = False
+        see(inv, B, "192.168.50.3", now, "iPad")
+        assert inv.devices[B]["maybe_same"] == A
+        d = inv.merge(B, A)
+        assert B not in inv.devices and d["name"] == "Sam's iPad" and d["online"] and d["ip"] == "192.168.50.3"
+        assert d["active_mac"] == B and d["approved"]
+
+        inv = start()                                  # survives a restart, and B doesn't come back as new
+        see(inv, B, "192.168.50.3", now + 60)
+        assert list(inv.devices) == [A] and len(kinds(inv, "new")) == 2
+        see(inv, A, "192.168.50.2", now + 70)          # both at once: keeps the one in use, no "moved" noise
+        assert inv.devices[A]["ip"] == "192.168.50.3" and kinds(inv, "ip") == []
+        see(inv, A, "192.168.50.2", now + 1000)        # B has gone quiet: switch
+        assert inv.devices[A]["ip"] == "192.168.50.2" and kinds(inv, "ip") == []
+        assert {r["ip"] for r in inv.store.ip_history(inv.macs_of(inv.devices[A]))} == {"192.168.50.2", "192.168.50.3"}
+
+        inv.split(A, B)
+        assert set(inv.devices) == {A, B} and inv.devices[A]["owner"] == "Sam"
+        assert set(start().devices) == {A, B}
+        refused(inv.merge, A, A)
+
+
+def test_retire_and_come_back():
+    with inventory() as start:
+        inv = start()
+        now = time.time()
+        see(inv, C, "192.168.50.4", now, "Old-NAS")
+        refused(inv.update_device, C, {"retired": True})   # still online
+        inv.devices[C]["online"] = False
+        inv.update_device(C, {"retired": True})
+        assert start().devices[C]["retired"]
+        see(inv, C, "192.168.50.4", now + 5)
+        assert not inv.devices[C]["retired"] and len(kinds(inv, "back")) == 1
+
+
+def test_connected_through():
+    with inventory() as start:
+        inv = start()
+        now = time.time()
+        see(inv, A, "192.168.50.2", now, "Powerline-1", "wired")
+        d = see(inv, C, "192.168.50.4", now, "Smart-Plug-1", "wired")
+        assert d["indirect"]                             # no plug has a network socket
+        inv.update_device(C, {"via": A})
+        assert d["via"] == A and not d["indirect"]
+        refused(inv.update_device, A, {"via": C})        # no loops
+        refused(inv.update_device, C, {"via": C})
+        inv.forget(A)
+        assert d["via"] is None
+
+
+def test_page_loads_the_matching_script():
+    import re
+    from app.server import index_html
+    html = index_html()
+    assert re.search(r'src="/app\.js\?v=[0-9a-f]{12}"', html) and re.search(r'href="/style\.css\?v=[0-9a-f]{12}"', html)
+
+
+def test_other_network():
+    with inventory() as start:
+        inv = start()
+        assert inv.other_network({"ip": "192.168.52.99"}) == "192.168.52.0/24"
+        assert inv.other_network({"ip": "192.168.50.12"}) is None and inv.other_network({"ip": None}) is None
+
+
+def test_poor_names_and_suggestions():
+    from app.naming import is_poor, noun, suggestions
+    d = {"vendor": "Nintendo Co.,Ltd", "auto": {"kind": "Games console"}}
+    assert is_poor(d, "Nintendo Co  Ltd") and suggestions(d, "Nintendo Co  Ltd") == ["Nintendo games console"]
+    for bad in ("dhcpcd-9 9 9 Linux-1 2 3 armv", "0a1b2c3d4e5f", "iPhone", "android-dhcp-1", "amazon-0a1b2c3d4",
+                "Private \u00b7AB12"):
+        assert is_poor({}, bad), bad
+    for good in ("Mesh-Node-1", "StudyPC", "KL50", "Phone-1", "Printer-1"):
+        assert not is_poor({"vendor": "Example Inc"}, good), good
+    assert not is_poor({"label": "iPhone"}, "iPhone")    # chosen by hand, so it's fine
+    assert noun({}, "iPad") == "iPad"
+    assert noun({"auto": {"kind": "Phone/Tablet"}}, "Sam's iPad") == "iPad"
+    d = {"signals": {"mdns": {"instances": ["SpotifyConnect #5", "none-2", "0123456789abcdef0123456789abcdef",
+                                            "01234567-89ab-cdef-0123-456789abcdef", "TV-0123456789abcdef0123456789abcdef",
+                                            "AbCdEfGhIjKlMnOp/QrStUvWxYz01/23456789"]},
+                     "ssdp": {"friendlyName": "[TV] Example 7 Series (50)"}}}
+    assert suggestions(d, "Example") == ["Example 7 Series (50)"]
 
 
 if __name__ == "__main__":

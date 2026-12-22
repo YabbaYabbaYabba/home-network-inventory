@@ -10,9 +10,9 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from . import discovery
+from . import discovery, naming
 from .asus import AsusRouter, AuthError, CertChanged, LockedOut, RouterError, band_name, fmt_fp
-from .classify import GROUP_IDS, classify, model_text
+from .classify import GROUP_IDS, classify, model_text, wifi_only
 from .store import Store
 
 log = logging.getLogger("inventory")
@@ -21,6 +21,25 @@ try:
     from netaddr import EUI
 except ImportError:  # pragma: no cover
     EUI = None
+
+
+IMPORTANT = ["new", "ip", "cert", "approved", "forgot", "baseline", "back", "retired", "merged"]
+SETTLE_SECONDS = 300      # after a start, collect who is there before logging anyone as online
+SAME_VISIT_SECONDS = 180  # a merged device keeps its current address until that one goes quiet this long
+
+
+def span(seconds: float) -> str:
+    m = int(seconds // 60)
+    if m < 60:
+        return f"{max(m, 1)} min"
+    if m < 48 * 60:
+        return f"{m // 60} h {m % 60} min" if m % 60 else f"{m // 60} h"
+    return f"{m // 1440} days"
+
+
+def _names(devs: list[dict]) -> str:
+    names = sorted((display_name(d) for d in devs), key=str.lower)
+    return ", ".join(names[:6]) + (f" and {len(names) - 6} more" if len(names) > 6 else "")
 
 
 def oui_vendor(mac: str) -> str | None:
@@ -51,8 +70,13 @@ class Inventory:
     def __init__(self, store: Store, cfg: dict):
         self.store, self.cfg = store, cfg
         self.devices: dict[str, dict] = store.load_devices()
+        self.alias: dict[str, str] = {}  # MAC of a merged device -> MAC of the device it is part of
         for d in self.devices.values():
-            d["online"] = False  # nothing is online until it's seen again
+            for m in d.get("merged") or {}:
+                self.alias[m] = d["mac"]
+        for m in self.alias:
+            self.devices.pop(m, None)
+        self._begin_settling()
         self.router = AsusRouter(cfg["router_url"], cfg["router_user"], cfg["router_password"],
                                  pin=cfg["router_cert_sha256"], saved_pin=store.get_meta("router_cert") or "",
                                  on_pin=lambda p: store.set_meta("router_cert", p))
@@ -75,16 +99,72 @@ class Inventory:
         self._tr_retry = 0.0
         self._alert_session: aiohttp.ClientSession | None = None
 
+    # ================================================================ start-up
+    def _begin_settling(self) -> None:
+        """Nothing is online until it's seen again, but a restart is one line in the log, not one per device."""
+        now = time.time()
+        self._settle_back: set[str] = set()
+        self._was_online = {m for m, d in self.devices.items() if d.get("online")}
+        for d in self.devices.values():
+            d["online"] = False
+        self._settle_until = now + SETTLE_SECONDS if self.devices else 0.0
+        self._restart_event = None
+        if self.devices:
+            alive = float(self.store.get_meta("alive") or 0) or max(d.get("last_seen") or 0 for d in self.devices.values())
+            self._restart_text = f"Monitoring restarted after {span(max(now - alive, 0))} off"
+            self._restart_event = self.store.add_event("restart", None, self._restart_text)["id"]
+
+    def finish_settling(self) -> None:
+        if not self._settle_until:
+            return
+        self._settle_until = 0.0
+        on = {m for m, d in self.devices.items() if d.get("online")}
+        parts = [f"{len(on)} online"]
+        # new devices have their own line, and retired ones their own "is back" line
+        back = [self.devices[m] for m in on - self._was_online if m in self._settle_back]
+        gone = [self.devices[m] for m in self._was_online - on if m in self.devices]
+        if back:
+            parts.append(f"joined meanwhile: {_names(back)}")
+        for d in gone:
+            self.store.save_device(d)  # stored as offline now, so the next restart doesn't report it again
+        if gone:
+            parts.append(f"no longer seen: {_names(gone)}")
+        self.store.update_event(self._restart_event, f"{self._restart_text}. " + "; ".join(parts))
+        self.notify()
+
     # ================================================================ devices
+    def resolve(self, mac: str) -> str:
+        return self.alias.get(mac, mac)
+
+    def macs_of(self, d: dict) -> list[str]:
+        return [d["mac"], *(d.get("merged") or {})]
+
+    @staticmethod
+    def is_active(d: dict, mac: str) -> bool:
+        """Is this the address a (merged) device is using now?"""
+        return (d.get("active_mac") or d["mac"]) == mac
+
     def observe(self, mac: str, ip: str | None, source: str, ts: float, online: bool = True,
                 router: dict | None = None) -> dict:
-        d = self.devices.get(mac)
+        d = self.devices.get(self.resolve(mac))
+        switched = False
+        if d is not None and d.get("merged") and online:
+            seen = d.setdefault("mac_seen", {})
+            seen[mac] = ts
+            if not self.is_active(d, mac):
+                if seen.get(d.get("active_mac") or d["mac"], 0) > ts - SAME_VISIT_SECONDS:
+                    d["last_seen"] = max(d.get("last_seen") or 0, ts)
+                    self.store.seen_ip(mac, ip, ts) if ip else None
+                    return d  # e.g. a laptop on Wi-Fi and Ethernet at once: keep showing the one in use
+                d["active_mac"], switched = mac, True
+                d["random_mac"] = discovery.is_random_mac(mac)
         if d is None:
             d = {"mac": mac, "first_seen": ts, "last_seen": ts if online else 0, "ip": ip, "online": False,
                  "vendor": oui_vendor(mac) or (router or {}).get("vendor"),
                  "random_mac": discovery.is_random_mac(mac), "signals": {"router": router} if router else {},
                  "conn": (router or {}).get("conn") if online else None,
-                 "label": None, "group_manual": None, "notes": "", "approved": False, "seen": {}}
+                 "label": None, "group_manual": None, "notes": "", "approved": False, "seen": {},
+                 "owner": None, "room": None, "via": None, "retired": False}
             self.devices[mac] = d
             self._maybe_same(d)
             self._event("new", mac, f"New device: {display_name(d)}" + (f" at {ip}" if ip else "")
@@ -94,11 +174,17 @@ class Inventory:
             d.setdefault("seen", {})[source] = ts
             if not d.get("online"):
                 d["online"] = True
-                if d.get("first_seen") != ts:
-                    self._event("online", mac, f"{display_name(d)} came online")
+                if d.get("retired"):
+                    d["retired"] = False
+                    self._event("back", d["mac"], f"{display_name(d)} is back on the network (it was retired)", alert=True)
+                elif d.get("first_seen") != ts:
+                    if ts < self._settle_until:
+                        self._settle_back.add(d["mac"])
+                    else:
+                        self._event("online", d["mac"], f"{display_name(d)} came online")
         if ip and online:
-            if d.get("ip") and d["ip"] != ip:
-                self._event("ip", mac, f"{display_name(d)} moved from {d['ip']} to {ip}")
+            if d.get("ip") and d["ip"] != ip and not switched:
+                self._event("ip", d["mac"], f"{display_name(d)} moved from {d['ip']} to {ip}")
             d["ip"] = ip
             self.store.seen_ip(mac, ip, ts)
         elif ip and not d.get("ip"):
@@ -109,9 +195,9 @@ class Inventory:
         """Phones get a new random MAC now and then; point at the device it probably replaced."""
         if not d["random_mac"]:
             return
-        name = display_name(d)
+        name = display_name(d)  # compared with the other's own name, not the one you gave it
         for o in self.devices.values():
-            if o is not d and o.get("random_mac") and display_name(o) == name and not o.get("online"):
+            if o is not d and not o.get("retired") and o.get("random_mac") and display_name({**o, "label": None}) == name and not o.get("online"):
                 d["maybe_same"] = o["mac"]
                 break
 
@@ -119,6 +205,19 @@ class Inventory:
         d["auto"] = classify(d)
         d["model"] = model_text(d)
         d["name"] = display_name(d)
+        d["poor_name"] = naming.is_poor(d, d["name"])
+        d["suggest"] = naming.suggestions(d, d["name"]) if d["poor_name"] or not d.get("approved") else []
+        d["noun"] = naming.noun(d, d["name"])
+        d["indirect"] = d.get("conn") == "wired" and not d.get("via") and not d.get("is_router") and wifi_only(d)
+
+    def other_network(self, d: dict) -> str | None:
+        """The /24 of a device that isn't on the main network (a guest or IoT Wi-Fi), else None."""
+        try:
+            ip = ipaddress.ip_address(d.get("ip") or "")
+            net = self.subnet or ipaddress.ip_network(f"{self.info['lan_ipaddr']}/{self.info['lan_netmask']}", strict=False)
+        except (ValueError, KeyError):
+            return None
+        return None if ip in net else str(ipaddress.ip_network(f"{ip}/24", strict=False))
 
     def group_of(self, d: dict) -> str:
         g = d.get("group_manual")
@@ -130,6 +229,18 @@ class Inventory:
 
     def update_device(self, mac: str, changes: dict) -> dict:
         d = self.devices[mac]
+        if "via" in changes:
+            d["via"] = self._check_via(d, changes["via"])
+        for k in ("owner", "room"):
+            if k in changes:
+                d[k] = " ".join(str(changes[k] or "").split())[:40] or None
+        if "retired" in changes:
+            want = bool(changes["retired"])
+            if want and (d.get("is_router") or d.get("online")):
+                raise ValueError("Only a device that is offline can be retired.")
+            if want != bool(d.get("retired")):
+                d["retired"] = want
+                self._event("retired", mac, f"{display_name(d)} " + ("retired" if want else "is no longer retired"))
         if "label" in changes:
             d["label"] = (str(changes["label"] or "").strip()[:80]) or None
         if "group" in changes:
@@ -146,10 +257,98 @@ class Inventory:
         self.notify()
         return d
 
+    def _check_via(self, d: dict, parent: str | None) -> str | None:
+        """What a device plugs into or gets its Wi-Fi from. One level deep, so the map can always draw it."""
+        if not parent:
+            return None
+        p = self.devices.get(self.resolve(str(parent).upper()))
+        if p is None or p is d or p.get("is_router"):
+            raise ValueError("Choose another device for \u201cconnected through\u201d.")
+        if p.get("via"):
+            raise ValueError(f"{display_name(p)} is itself connected through another device.")
+        if any(o.get("via") == d["mac"] for o in self.devices.values()):
+            raise ValueError("Other devices connect through this one, so it can't go behind another.")
+        return p["mac"]
+
+    def _repoint(self, old: str, new: str | None) -> None:
+        for o in self.devices.values():
+            if o.get("via") == old or o.get("maybe_same") == old:
+                for k in ("via", "maybe_same"):
+                    if o.get(k) == old:
+                        o[k] = new if new != o["mac"] else None
+                self.save(o)
+
+    def merge(self, src: str, dst: str) -> dict:
+        """src is really dst (a new private MAC, or its other network card). Reversible with split()."""
+        s, d = self.devices.get(src), self.devices.get(dst)
+        if s is None or d is None or s is d:
+            raise ValueError("Choose two different devices.")
+        if s.get("is_router") or d.get("is_router") or s.get("is_self") or s.get("mesh_node"):
+            raise ValueError("The router, mesh nodes and this NAS can't be merged into another device.")
+        name = display_name(s)
+        seen = {d["mac"]: d.get("last_seen") or 0, **(d.get("mac_seen") or {}),
+                s["mac"]: s.get("last_seen") or 0, **(s.get("mac_seen") or {})}
+        merged = {**(d.get("merged") or {}), **(s.get("merged") or {})}
+        merged[src] = {k: v for k, v in s.items() if k not in ("merged", "mac_seen", "active_mac")}
+        newer = (bool(s.get("online")), s.get("last_seen") or 0) > (bool(d.get("online")), d.get("last_seen") or 0)
+        d["signals"] = {**(d.get("signals") or {}), **(s.get("signals") or {})} if newer else \
+            {**(s.get("signals") or {}), **(d.get("signals") or {})}
+        if newer:
+            d["active_mac"] = s.get("active_mac") or src
+            for k in ("ip", "conn", "mesh_parent", "online", "random_mac"):
+                d[k] = s.get(k)
+        for k in ("label", "owner", "room", "notes", "group_manual", "vendor"):
+            d[k] = d.get(k) or s.get(k)
+        d["first_seen"] = min(d["first_seen"], s["first_seen"])
+        d["last_seen"] = max(d.get("last_seen") or 0, s.get("last_seen") or 0)
+        d["approved"] = bool(d.get("approved") or s.get("approved"))
+        d["retired"] = bool(d.get("retired") and s.get("retired"))
+        d["merged"], d["mac_seen"] = merged, seen
+        if not d.get("via") and s.get("via") != dst:
+            d["via"] = s.get("via")
+        del self.devices[src]
+        for m in merged:
+            self.alias[m] = dst
+        self._repoint(src, dst)
+        if d.get("via") and any(o.get("via") == dst for o in self.devices.values()):
+            d["via"] = None
+        if d.get("maybe_same") in (src, dst):
+            d["maybe_same"] = None
+        self.save(d)  # saved before src is deleted: a crash in between loses nothing
+        self.store.delete_device(src, keep_history=True)
+        self._event("merged", dst, f"{name} ({src[-5:]}) merged into {display_name(d)}")
+        self.notify()
+        return d
+
+    def split(self, dst: str, src: str) -> dict:
+        """Undo a merge: src becomes a device of its own again."""
+        d = self.devices[dst]
+        if src not in (d.get("merged") or {}):
+            raise ValueError("That address isn't part of this device.")
+        s = d["merged"].pop(src)
+        self.alias.pop(src, None)
+        s.update(mac=src, online=False, maybe_same=None)
+        s["last_seen"] = max(s.get("last_seen") or 0, (d.get("mac_seen") or {}).pop(src, 0))
+        if s.get("via") not in self.devices or self.devices[s["via"]].get("via"):
+            s["via"] = None
+        self.devices[src] = s
+        if d.get("active_mac") == src:  # its other address is picked up again at the next pass
+            d.update(active_mac=None, online=False, random_mac=discovery.is_random_mac(dst))
+            old = self.store.ip_history([dst])
+            d["ip"] = old[0]["ip"] if old else None
+        self.save(s)
+        self.save(d)
+        self._event("merged", src, f"{display_name(s)} ({src[-5:]}) split from {display_name(d)}")
+        self.notify()
+        return d
+
     def forget(self, mac: str) -> None:
         d = self.devices.pop(mac, None)
         if d:
-            self.store.delete_device(mac)
+            for m in self.macs_of(d):
+                self.alias.pop(m, None)
+                self.store.delete_device(m)
+            self._repoint(mac, None)
             self._event("forgot", mac, f"Removed {display_name(d)} from the inventory")
 
     def approve_all(self) -> int:
@@ -179,7 +378,8 @@ class Inventory:
         try:
             if "ntfy" in (urlsplit(url).hostname or ""):
                 await self._alert_session.post(url, data=text.encode(), headers={
-                    "Title": "Home network: new device", "Tags": "warning"})
+                    "Title": "Home network: " + ("device is back" if kind == "back" else "new device"),
+                    "Tags": "warning"})
             else:  # Slack, Discord, Home Assistant and most others accept one of these keys
                 await self._alert_session.post(url, json={"text": text, "content": text, "title": "New device",
                                                           "event": kind, "device": dev})
@@ -225,6 +425,8 @@ class Inventory:
         parents = {c["mesh_parent"] for c in clients if c.get("mesh_parent")} - {router_mac, ""}
         for c in clients:
             d = self.observe(c["mac"], c["ip"], "router", now, online=c["online"], router=c)
+            if not self.is_active(d, c["mac"]):
+                continue  # an old or second address of a merged device
             d.setdefault("signals", {})["router"] = c
             if c["online"]:
                 d["conn"] = c["conn"]
@@ -300,6 +502,9 @@ class Inventory:
         self._setup_scan()
         if self.local_mac and self.local_ip and self.sstate["enabled"]:
             d = self.observe(self.local_mac, self.local_ip, "scan", time.time())
+            for o in self.devices.values():
+                if o is not d and o.pop("is_self", None):  # the app has moved here from another machine
+                    self.save(o)
             d["is_self"] = True
             d["approved"] = True
             d["conn"] = d.get("conn") or "wired"
@@ -335,7 +540,7 @@ class Inventory:
         now = time.time()
         for ip, mac in found.items():
             self.save(self.observe(mac, ip, "scan", now))
-        if self.local_mac in self.devices:
+        if self.resolve(self.local_mac or "") in self.devices:
             self.observe(self.local_mac, self.local_ip, "scan", now)
         self.sstate.update(last=now, found=len(found))
 
@@ -395,6 +600,9 @@ class Inventory:
             await asyncio.sleep(30)
             now = time.time()
             changed = False
+            self.store.set_meta("alive", str(now))
+            if self._settle_until and now >= self._settle_until:
+                self.finish_settling()
             for d in self.devices.values():
                 if d.get("is_router") and self.rstate["ok"]:
                     d["last_seen"] = now
@@ -465,8 +673,9 @@ class Inventory:
                     dt = max(now - t0, 0.5)
                     for mac, (tx, rx) in tr.items():
                         if mac in prev:
-                            devices[mac] = {"down": _delta(prev[mac][0], tx) * 8 / dt,
-                                            "up": _delta(prev[mac][1], rx) * 8 / dt}
+                            r = devices.setdefault(self.resolve(mac), {"down": 0.0, "up": 0.0})
+                            r["down"] += _delta(prev[mac][0], tx) * 8 / dt
+                            r["up"] += _delta(prev[mac][1], rx) * 8 / dt
                 self._prev_tr = (now, tr)
                 state, self._tr_fails = "on", 0
             except (RouterError, ValueError) as e:
@@ -486,6 +695,7 @@ class Inventory:
         await asyncio.gather(self.router_loop(), self.scan_loop(), self.offline_loop(), self.traffic_loop())
 
     async def close(self) -> None:
+        self.store.set_meta("alive", str(time.time()))
         await self.router.logout()
         if self._alert_session:
             await self._alert_session.close()

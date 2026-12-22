@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 """
 
 
+def _marks(values: list[str]) -> str:
+    return ",".join("?" * len(values))
+
+
 class Store:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -53,10 +57,11 @@ class Store:
             self.db.execute("INSERT OR REPLACE INTO devices VALUES (?,?,?,?)",
                             (d["mac"], d["first_seen"], d["last_seen"], json.dumps(data, default=list)))
 
-    def delete_device(self, mac: str) -> None:
+    def delete_device(self, mac: str, keep_history: bool = False) -> None:
         with self.lock, self.db:
             self.db.execute("DELETE FROM devices WHERE mac=?", (mac,))
-            self.db.execute("DELETE FROM ips WHERE mac=?", (mac,))
+            if not keep_history:
+                self.db.execute("DELETE FROM ips WHERE mac=?", (mac,))
 
     # IP history
     def seen_ip(self, mac: str, ip: str, ts: float) -> None:
@@ -65,9 +70,10 @@ class Store:
                 "INSERT INTO ips VALUES (?,?,?,?) ON CONFLICT(mac, ip) DO UPDATE SET last_seen=excluded.last_seen",
                 (mac, ip, ts, ts))
 
-    def ip_history(self, mac: str) -> list[dict]:
+    def ip_history(self, macs: list[str]) -> list[dict]:
         return [dict(r) for r in self.db.execute(
-            "SELECT ip, first_seen, last_seen FROM ips WHERE mac=? ORDER BY last_seen DESC LIMIT 20", (mac,))]
+            "SELECT ip, MIN(first_seen) AS first_seen, MAX(last_seen) AS last_seen FROM ips "
+            f"WHERE mac IN ({_marks(macs)}) GROUP BY ip ORDER BY 3 DESC LIMIT 20", macs)]
 
     # events
     def add_event(self, kind: str, mac: str | None, text: str, ts: float | None = None) -> dict:
@@ -76,12 +82,25 @@ class Store:
             cur = self.db.execute("INSERT INTO events (ts, kind, mac, text) VALUES (?,?,?,?)", (ts, kind, mac, text))
         return {"id": cur.lastrowid, "ts": ts, "kind": kind, "mac": mac, "text": text}
 
-    def events(self, limit: int = 200, mac: str | None = None) -> list[dict]:
-        if mac:
-            q = self.db.execute("SELECT * FROM events WHERE mac=? ORDER BY id DESC LIMIT ?", (mac, limit))
-        else:
-            q = self.db.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,))
-        return [dict(r) for r in q]
+    def update_event(self, event_id: int, text: str) -> None:
+        with self.lock, self.db:
+            self.db.execute("UPDATE events SET text=? WHERE id=?", (text, event_id))
+
+    def events(self, limit: int = 200, macs: list[str] | None = None, kinds: list[str] | None = None,
+               before: int | None = None) -> list[dict]:
+        """Newest first. The filters run in the database, so a busy log can't push out what was asked for."""
+        where, args = [], []
+        if macs:
+            where.append(f"mac IN ({_marks(macs)})")
+            args += macs
+        if kinds:
+            where.append(f"kind IN ({_marks(kinds)})")
+            args += kinds
+        if before is not None:
+            where.append("id < ?")
+            args.append(before)
+        sql = "SELECT * FROM events" + (" WHERE " + " AND ".join(where) if where else "")
+        return [dict(r) for r in self.db.execute(sql + " ORDER BY id DESC LIMIT ?", (*args, limit))]
 
     # meta
     def get_meta(self, k: str) -> str | None:

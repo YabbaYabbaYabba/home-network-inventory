@@ -59,6 +59,9 @@ DEVICES = [
     (P + "62", "Doorbell-1", "", "1", 62, 1.5),
     (P + "70", "Printer-1", "", "2", 70, 0),
     (P + "80", "", "", "0", 80, 0),
+    (P + "03", "Powerline-1", "", "0", 3, 0),
+    (P + "56", "Smart-Plug-3", "", "0", 56, 0.01),    # on the powerline adapter's Wi-Fi, so "wired"
+    (P + "90", "Guest-Sensor", "", "1", "192.168.52.90", 0.01),  # on the guest network
 ]
 NEWCOMER = ("E2:11:4F:9A:00:01", "", "", "2", 199, 0.5)
 OFFLINE = {"AE:21:0F:88:12:35"}  # in the router's history but switched off
@@ -78,10 +81,10 @@ def clientlist():
     cl = {}
     for mac, name, vendor, wl, ip, _ in devices():
         cl[mac] = {
-            "type": "0", "defaultType": "0", "name": name, "nickName": "", "ip": f"192.168.50.{ip}",
+            "type": "0", "defaultType": "0", "name": name, "nickName": "", "ip": ip if isinstance(ip, str) else f"192.168.50.{ip}",
             "mac": mac, "from": "networkmapd", "macRepeat": "0", "isGateway": "0", "isWebServer": "0",
             "isPrinter": "0", "isITunes": "0", "dpiType": "", "dpiDevice": "", "vendor": vendor,
-            "isWL": wl, "isGN": "", "isOnline": "0" if mac in OFFLINE else "1", "ssid": "",
+            "isWL": wl, "isGN": "1" if isinstance(ip, str) else "", "isOnline": "0" if mac in OFFLINE else "1", "ssid": "",
             "isLogin": "0", "opMode": "0", "rssi": str(-40 - random.randint(0, 35)) if wl != "0" else "0",
             "curTx": str(random.choice([144, 286, 573, 866, 1201])) if wl != "0" else "",
             "curRx": str(random.choice([72, 144, 286, 573])) if wl != "0" else "",

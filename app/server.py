@@ -133,13 +133,22 @@ async def h_state(request: web.Request):
 
 
 async def h_events(request: web.Request):
-    """Older activity, a page at a time."""
+    """Activity a page at a time: older than `before`, about one device (`mac`), or matching a search (`q`)."""
+    i = inv(request)
     try:
-        before = int(request.query["before"])
-    except (KeyError, ValueError):
+        before = int(request.query["before"]) if "before" in request.query else None
+    except ValueError:
         return web.json_response({"error": "before must be an event id"}, status=400)
     kinds = IMPORTANT if request.query.get("filter") == "important" else None
-    return web.json_response({"events": inv(request).store.events(EVENT_PAGE, kinds=kinds, before=before)})
+    macs = None
+    if request.query.get("mac"):
+        d = i.devices.get(i.resolve(request.query["mac"].upper()))
+        if not d:
+            return web.json_response({"error": "Unknown device"}, status=404)
+        macs = i.macs_of(d)
+    q = request.query.get("q", "").strip()[:80]
+    evs = i.store.events(EVENT_PAGE, macs=macs, kinds=kinds, before=before, text=q, text_macs=i.find(q))
+    return web.json_response({"events": evs, "more": len(evs) == EVENT_PAGE})
 
 
 async def h_device(request: web.Request):

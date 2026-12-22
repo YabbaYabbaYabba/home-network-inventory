@@ -64,6 +64,7 @@ DEVICES = [
     (P + "90", "Guest-Sensor", "", "1", "192.168.52.90", 0.01),  # on the guest network
 ]
 NEWCOMER = ("E2:11:4F:9A:00:01", "", "", "2", 199, 0.5)
+WEAK = {P + "62": -88, P + "54": -78}  # far from the router
 OFFLINE = {"AE:21:0F:88:12:35"}  # in the router's history but switched off
 BEHIND_MESH = {"6E:4B:7C:21:90:AA", P + "60", P + "70"}
 
@@ -85,7 +86,7 @@ def clientlist():
             "mac": mac, "from": "networkmapd", "macRepeat": "0", "isGateway": "0", "isWebServer": "0",
             "isPrinter": "0", "isITunes": "0", "dpiType": "", "dpiDevice": "", "vendor": vendor,
             "isWL": wl, "isGN": "1" if isinstance(ip, str) else "", "isOnline": "0" if mac in OFFLINE else "1", "ssid": "",
-            "isLogin": "0", "opMode": "0", "rssi": str(-40 - random.randint(0, 35)) if wl != "0" else "0",
+            "isLogin": "0", "opMode": "0", "rssi": str(WEAK.get(mac, -40 - random.randint(0, 30))) if wl != "0" else "0",
             "curTx": str(random.choice([144, 286, 573, 866, 1201])) if wl != "0" else "",
             "curRx": str(random.choice([72, 144, 286, 573])) if wl != "0" else "",
             "totalTx": "", "totalRx": "", "wlConnectTime": "", "ipMethod": "DHCP", "ROG": "0",

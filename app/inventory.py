@@ -23,8 +23,9 @@ except ImportError:  # pragma: no cover
     EUI = None
 
 
-IMPORTANT = ["new", "ip", "cert", "approved", "forgot", "baseline", "back", "retired", "merged"]
+IMPORTANT = ["new", "ip", "cert", "approved", "forgot", "baseline", "back", "retired", "merged", "gap"]
 SETTLE_SECONDS = 300      # after a start, collect who is there before logging anyone as online
+GAP_SECONDS = 600         # off for longer than this is shown as time that was not monitored
 SAME_VISIT_SECONDS = 180  # a merged device keeps its current address until that one goes quiet this long
 
 
@@ -35,6 +36,15 @@ def span(seconds: float) -> str:
     if m < 48 * 60:
         return f"{m // 60} h {m % 60} min" if m % 60 else f"{m // 60} h"
     return f"{m // 1440} days"
+
+
+def _gap_text(start: float, end: float) -> str:
+    a, b = time.localtime(start), time.localtime(end)
+    if a[:3] == b[:3]:
+        when = f"{time.strftime('%H:%M', a)}\u2013{time.strftime('%H:%M', b)}"
+    else:
+        when = f"from {a.tm_mday} {time.strftime('%b %H:%M', a)} to {b.tm_mday} {time.strftime('%b %H:%M', b)}"
+    return f"Not monitored {when} ({span(end - start)})"
 
 
 def _names(devs: list[dict]) -> str:
@@ -111,8 +121,9 @@ class Inventory:
         self._restart_event = None
         if self.devices:
             alive = float(self.store.get_meta("alive") or 0) or max(d.get("last_seen") or 0 for d in self.devices.values())
-            self._restart_text = f"Monitoring restarted after {span(max(now - alive, 0))} off"
-            self._restart_event = self.store.add_event("restart", None, self._restart_text)["id"]
+            gap = now - alive > GAP_SECONDS
+            self._restart_text = _gap_text(alive, now) if gap else f"Monitoring restarted after {span(max(now - alive, 0))} off"
+            self._restart_event = self.store.add_event("gap" if gap else "restart", None, self._restart_text)["id"]
 
     def finish_settling(self) -> None:
         if not self._settle_until:
@@ -138,6 +149,16 @@ class Inventory:
 
     def macs_of(self, d: dict) -> list[str]:
         return [d["mac"], *(d.get("merged") or {})]
+
+    def find(self, q: str) -> list[str]:
+        """MACs of the devices whose current name, owner, room or address has every word of q."""
+        words = q.lower().split()
+        out = []
+        for d in self.devices.values() if words else ():
+            hay = " ".join(str(d.get(k) or "") for k in ("name", "label", "owner", "room", "ip", "mac")).lower()
+            if all(w in hay for w in words):
+                out += self.macs_of(d)
+        return out
 
     @staticmethod
     def is_active(d: dict, mac: str) -> bool:

@@ -87,8 +87,11 @@ class Store:
             self.db.execute("UPDATE events SET text=? WHERE id=?", (text, event_id))
 
     def events(self, limit: int = 200, macs: list[str] | None = None, kinds: list[str] | None = None,
-               before: int | None = None) -> list[dict]:
-        """Newest first. The filters run in the database, so a busy log can't push out what was asked for."""
+               before: int | None = None, text: str = "", text_macs: list[str] | None = None) -> list[dict]:
+        """Newest first. The filters run in the database, so a busy log can't push out what was asked for.
+
+        text: every word must be in the event's text, or the event is about one of text_macs.
+        """
         where, args = [], []
         if macs:
             where.append(f"mac IN ({_marks(macs)})")
@@ -96,6 +99,13 @@ class Store:
         if kinds:
             where.append(f"kind IN ({_marks(kinds)})")
             args += kinds
+        words = text.split()
+        if words:
+            likes = " AND ".join(["text LIKE ? ESCAPE '!'"] * len(words))
+            args += ["%" + "".join("!" + c if c in "!%_" else c for c in w) + "%" for w in words]
+            about = f" OR mac IN ({_marks(text_macs)})" if text_macs else ""
+            args += text_macs or []
+            where.append(f"(({likes}){about})")
         if before is not None:
             where.append("id < ?")
             args.append(before)

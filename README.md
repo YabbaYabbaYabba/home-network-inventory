@@ -2,16 +2,23 @@
 
 A small Docker app for the NAS that keeps an inventory of everything on the home network and draws a live map of it, with the ASUS router in the centre.
 
+- **Home page.** One look tells you whether all is well: how many devices are online, what needs review, weak Wi-Fi signals, Internet use right now and the latest activity.
 - **Finds devices on its own.** Anything that joins the network shows up within a couple of minutes, from two sources: the router's own client list and a scan from the NAS.
 - **Sorts them into groups**: network gear, NAS & servers, computers, phones & tablets, TV & media, smart home & IoT, cameras, printers. Each device shows *why* it was put in its group, and any group you set by hand always wins.
 - **Knows whose it is and where it is.** Give a device a name, owner and room straight from the Review list, with suggested names, and group the list by type, room or owner.
 - **One entry per real device.** Merge a phone that came back with a new private MAC, or a laptop's Wi-Fi and wired cards. Both histories are kept, and you can split them again.
+- **Sortable device list.** Sort by any column, filter to weak Wi-Fi or devices to review, and see each signal at a glance. On a phone it becomes a compact list, with the tabs in a bar at the bottom.
+- **Activity by day.** Search it or follow one device. A device that keeps coming and going takes one line, and time when the NAS was off is marked "Not monitored" instead of looking like every device left.
 - **Live network map.** The router is in the centre, the Internet, wired LAN, each Wi-Fi band and any AiMesh nodes branch off it, and every device hangs off the link it uses. Live throughput animates on the links, each kind of link (wired, 2.4, 5 and 6 GHz, AiMesh) has its own colour, and pointing at a device traces its path to the router. Toggles show or hide names, IP addresses, traffic and offline devices, and small graphs show the last two minutes of traffic.
 - **Security features.** A review queue for devices you haven't approved, alerts for new devices, IP address history, a flag for private (random) MAC addresses, and a hint when a phone has probably come back with a new random MAC. The inventory exports to CSV and JSON.
 
-| Map | Device details | iPhone |
-| --- | --- | --- |
-| <img src="docs/map.png" width="420"> | <img src="docs/device.png" width="420"> | <img src="docs/phone.png" width="200"> |
+| Home | Devices |
+| --- | --- |
+| <img src="docs/home.png" width="420"> | <img src="docs/devices.png" width="420"> |
+
+| Map | Phone |
+| --- | --- |
+| <img src="docs/map.png" width="420"> | <img src="docs/phone.png" width="200"> |
 
 *(Screenshots use demo data from the fake router in `tests/`.)*
 
@@ -19,7 +26,7 @@ A small Docker app for the NAS that keeps an inventory of everything on the home
 
 ```
                       ┌──────────── Docker on the NAS (host network) ────────────┐
-ASUS router  ◀── read only ──  Router reader: client list (60 s), traffic (3 s, while the map is open)
+ASUS router  ◀── read only ──  Router reader: client list (60 s), traffic (3 s, while the page is open)
 192.168.50.1:8443             │                                                          │
                       │  Scanner: ARP sweep of 192.168.50.0/24 (2 min)                     │
 devices on    ◀── lookups ──  Names & clues: reverse DNS, Bonjour/mDNS, UPnP/SSDP, NetBIOS   │
@@ -46,7 +53,7 @@ It **never** calls `apply.cgi`, so it cannot change a setting.
 
 **Old devices** can be retired: hidden from the lists and the map, but kept with their history. The Review tab suggests anything not seen for two weeks. If a retired device comes back, that raises an alert.
 
-**After a restart** the app takes five minutes to see who is there, then writes one line to the activity log (how long it was off, who joined, who is gone) instead of one per device.
+**After a restart** the app takes five minutes to see who is there, then writes one line to the activity log (when it was off, who joined, who is gone) instead of one per device.
 
 **Classification** is a set of readable rules in [`app/classify.py`](app/classify.py). Each clue adds points to a group, and the most points wins. The rules that fired appear on the device as "Why *Computers*", with a high, medium or low confidence. Wrong guesses are fixed with one tap, and the fix is kept.
 
@@ -60,7 +67,7 @@ It **never** calls `apply.cgi`, so it cannot change a setting.
 
 Without Traffic Analyzer, the map shows the interface totals and each device's Wi-Fi link speed and signal. The page says when per-device traffic isn't available. Turning on Traffic Analyzer or Adaptive QoS switches off the router's hardware NAT acceleration. On a VDSL line that's fine; on a gigabit fibre line it can cap your speed.
 
-Traffic is only read while someone has the map open (every 3 seconds). It stops a minute after the page closes, so the router isn't polled for nothing.
+Traffic is only read while someone has Home, Map or Devices open (every 3 seconds). It stops a minute after the page closes, so the router isn't polled for nothing.
 
 > **Check per-device directions on first run.** `getTraffic.asp` isn't documented by ASUS, and its format varies between firmware versions. The app assumes each row is `[mac, sent-to-device, received-from-device]`. If a device's ↓ and ↑ look swapped, or nothing shows, set `DEBUG_ENDPOINTS=1` and open `/api/debug/router?hook=/getTraffic.asp`. Send me the first few lines with the MACs blanked and I'll adjust the parser.
 
@@ -124,7 +131,7 @@ Port 8089 is used directly on the NAS, so pick another with `PORT=` if 8089 is t
 | `SCAN` / `SCAN_SECONDS` | `1` / `120` | Network scan on/off and interval |
 | `SCAN_SUBNET` | from the router | e.g. `192.168.50.0/24`; at most 1,024 addresses are scanned |
 | `CLIENTS_SECONDS` | `60` | How often the router's client list is read |
-| `LIVE_SECONDS` | `3` | Map refresh interval while it's open |
+| `LIVE_SECONDS` | `3` | How often traffic is refreshed while Home, Map or Devices is open |
 | `DEVICE_TRAFFIC` | `auto` | `auto` (use Traffic Analyzer if available), `on`, `off` |
 | `MDNS` / `SSDP` / `NETBIOS` | `1` | Discovery methods for names and device types |
 | `PORT_PROBE` | `0` | `1` = check 19 common TCP ports on each new device (helps classification; some IDS will notice). You can always check one device by hand from its page. |

@@ -290,6 +290,27 @@ def test_important_events_survive_a_busy_log():
         assert older[0]["id"] == page[-1]["id"] - 1 and len(older) == 150
 
 
+def test_event_search():
+    with inventory() as start:
+        inv = start()
+        now = time.time()
+        see(inv, A, "192.168.50.2", now, "iPad")
+        see(inv, B, "192.168.50.3", now, "Watch")
+        inv.update_device(A, {"label": "Sam's tablet"})
+        find = lambda q, **k: [e["text"] for e in inv.store.events(50, text=q, text_macs=inv.find(q), **k)]  # noqa: E731
+        assert any("iPad" in t for t in find("sam tablet"))        # logged under its old name, found by its new one
+        assert find("watch") and not any("iPad" in t for t in find("watch"))
+        assert find("%") == [] and find("_") == [] and find("nothing here") == []
+        assert find("watch", macs=[A]) == []
+
+
+def test_gap_text():
+    from app.inventory import _gap_text
+    day = time.mktime((2026, 12, 21, 1, 0, 0, 0, 0, -1))
+    assert _gap_text(day, day + 8 * 3600) == "Not monitored 01:00\u201309:00 (8 h)"
+    assert _gap_text(day - 7200, day) == "Not monitored from 20 Dec 23:00 to 21 Dec 01:00 (2 h)"
+
+
 def test_restart_is_one_line():
     with inventory() as start:
         inv = start()
@@ -305,13 +326,14 @@ def test_restart_is_one_line():
         see(inv, B, "192.168.50.3", now)
         inv.finish_settling()
         assert kinds(inv, "online") == []
-        (text,) = kinds(inv, "restart")
-        assert text == "Monitoring restarted after 8 h off. 2 online; joined meanwhile: Two; no longer seen: Three"
+        (text,) = kinds(inv, "gap")
+        assert text.startswith("Not monitored ")
+        assert text.endswith("(8 h). 2 online; joined meanwhile: Two; no longer seen: Three")
         again = start()                       # Three is old news at the next restart
         for m, ip in ((A, "192.168.50.2"), (B, "192.168.50.3")):
             see(again, m, ip, now)
         again.finish_settling()
-        assert kinds(again, "restart")[0].endswith("off. 2 online")
+        assert kinds(again, "gap")[0].endswith("(8 h). 2 online")
         see(inv, C, "192.168.50.4", now + 1)  # after settling, it's normal news again
         assert kinds(inv, "online") == ["Three came online"]
 

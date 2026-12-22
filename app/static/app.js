@@ -23,10 +23,11 @@ const ICONS = {
 const svgIcon = (k, color) => `<svg viewBox="0 0 24 24" stroke="${esc(color || "currentColor")}"><path d="${ICONS[k] || ICONS.question}"/></svg>`;
 
 const S = {
-  state: null, version: null, live: null, view: "map", sel: null,
+  state: null, version: null, live: null, view: "home", sel: null,
   devFilter: "online", evFilter: "important", hidden: new Set(),
-  groupBy: "type", drafts: {}, older: { all: [], important: [] }, olderDone: {},
-  showOffline: false, labels: true, ips: true, traffic: true, hover: null,
+  groupBy: "type", sort: { k: "name", dir: 1 }, drafts: {},
+  act: { q: "", mac: "", extra: [], more: null, token: 0 }, openRuns: new Set(),
+  showOffline: false, labels: true, ips: true, traffic: true, hover: null, folds: [],
 };
 const byMac = () => Object.fromEntries((S.state?.devices || []).map((d) => [d.mac, d]));
 const groupInfo = (id) => (S.state?.groups || []).find((g) => g.id === id) || { id, label: id, color: "#94a3b8", icon: "question" };
@@ -53,9 +54,16 @@ function ago(ts) {
 function when(ts) {
   if (!ts) return "–";
   const d = new Date(ts * 1000), now = new Date();
-  const t = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  if (d.toDateString() === now.toDateString()) return t;
-  return `${d.toLocaleDateString([], { day: "numeric", month: "short" })} ${t}`;
+  if (d.toDateString() === now.toDateString()) return clock(ts);
+  return `${d.toLocaleDateString("en-GB", { day: "numeric", month: "short" })} ${clock(ts)}`;
+}
+const clock = (ts) => new Date(ts * 1000).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+function dayName(ts) {
+  const d = new Date(ts * 1000), y = new Date();
+  if (d.toDateString() === y.toDateString()) return "Today";
+  y.setDate(y.getDate() - 1);
+  if (d.toDateString() === y.toDateString()) return "Yesterday";
+  return d.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" });
 }
 const connLabel = (c) => (c === "wired" ? "Wired" : c ? c + " Wi-Fi" : "–");
 // How a device really connects: the router calls everything behind an extender "wired".
@@ -66,6 +74,11 @@ function linkLabel(d) {
 }
 const active = () => S.state.devices.filter((d) => !d.retired);
 const macNow = (d) => d.active_mac || d.mac;
+// Wi-Fi signal in dBm: closer to 0 is stronger. Below about -75 most devices start to struggle.
+const WEAK = -75, VERY_WEAK = -85;
+const signalOf = (d) => (d.online && d.conn !== "wired" && d.rssi < 0 ? d.rssi : null);
+const isWeak = (d) => !d.retired && signalOf(d) !== null && signalOf(d) <= WEAK;
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many || one + "s"}`;
 const GONE_DAYS = 14;
 const isGone = (d) => !d.online && !d.retired && !d.is_router && Date.now() / 1000 - (d.last_seen || d.first_seen) > GONE_DAYS * 86400;
 const ROOMS = ["Living room", "Kitchen", "Bedroom", "Bathroom", "Office", "Hall", "Garage", "Garden", "Loft"];
@@ -98,7 +111,7 @@ async function loadState(force) {
 }
 
 async function loadLive() {
-  if (S.view !== "map" || document.hidden) return;
+  if (!["home", "map", "devices"].includes(S.view) || document.hidden) return;
   try {
     S.live = await api("/api/live");
     recordHistory(S.live.ifaces);
@@ -128,10 +141,15 @@ function render() {
   $("#review-badge").textContent = unrev;
   renderBanners();
   renderChoices();
+  if (S.view === "home") renderHome();
   if (S.view === "map") renderMap();
   if (S.view === "devices") renderDevices();
   if (S.view === "review") renderReview();
-  if (S.view === "activity") renderEvents();
+  if (S.view === "activity") {
+    renderEvents();
+    // keep a search current too, unless older pages have been opened
+    if (filtered() && !S.act.paged && S.act.version !== S.version) fetchEvents().then(renderEvents, () => {});
+  }
   if (S.view === "router") renderRouter();
   if (S.sel && !$("#sheet").hidden) refreshSheetHeader();
   $("#footer").innerHTML = `Updated ${esc(when(st.now))}`;
@@ -180,11 +198,89 @@ function showView(v) {
   S.view = v;
   $$("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.view === v));
   $$(".view").forEach((el) => (el.hidden = el.id !== `view-${v}`));
-  try { localStorage.setItem("view", v); } catch (e) { /* private mode */ }
+  // a reload stays where you were, a new visit starts on Home
+  try { sessionStorage.setItem("view", v); } catch (e) { /* private mode */ }
+  if (v === "map") S.fitNext = true;
   render();
-  if (v === "map") { S.fitNext = true; loadLive(); }
+  if (["home", "map", "devices"].includes(v)) loadLive();
 }
-$("#tabs").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) showView(b.dataset.view); });
+function goTo(v) { showView(v); scrollTo(0, 0); }
+$("#tabs").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) goTo(b.dataset.view); });
+
+// ------------------------------------------------------------------ HOME
+const names = (l, n = 3) => l.slice(0, n).map((d) => d.name).join(", ") + (l.length > n ? ` and ${l.length - n} more` : "");
+
+function attention() {
+  const all = active(), out = [];
+  const fresh = all.filter((d) => !d.approved).sort((a, b) => b.first_seen - a.first_seen);
+  const weak = all.filter(isWeak).sort((a, b) => a.rssi - b.rssi);
+  const odd = all.filter((d) => d.indirect && d.online);
+  const gone = all.filter((d) => d.approved && isGone(d));
+  const poor = all.filter((d) => d.approved && d.poor_name && !isGone(d));
+  if (fresh.length) out.push({ icon: "question", c: "warn", t: `${plural(fresh.length, "device")} to review`, s: names(fresh), go: 'data-go="review"' });
+  for (const d of weak.slice(0, 3)) out.push({ icon: "wifi", c: d.rssi <= VERY_WEAK ? "bad" : "warn", t: `${d.name} has a ${d.rssi <= VERY_WEAK ? "very weak" : "weak"} signal`,
+    s: [`${d.rssi} dBm`, connLabel(d.conn), d.room].filter(Boolean).join(" · "), go: `data-open="${d.mac}"` });
+  if (weak.length > 3) out.push({ icon: "wifi", c: "warn", t: `${weak.length - 3} more with a weak signal`, s: names(weak.slice(3)), go: 'data-go="devices" data-filter="weak"' });
+  if (odd.length === 1) out.push({ icon: "wired", c: "info", t: `${odd[0].name} is probably behind an extender`, s: "Choose which one it connects through", go: `data-open="${odd[0].mac}"` });
+  else if (odd.length) out.push({ icon: "wired", c: "info", t: `${odd.length} devices are probably behind an extender`, s: names(odd), go: 'data-go="devices" data-filter="online"' });
+  if (gone.length) out.push({ icon: "question", c: "info", t: `${plural(gone.length, "device")} not seen for two weeks`, s: names(gone), go: 'data-go="review" data-to="#gone-card"' });
+  if (poor.length) out.push({ icon: "bulb", c: "info", t: `${plural(poor.length, "device")} could use a better name`, s: names(poor), go: 'data-go="review" data-to="#names-card"' });
+  return { list: out, fresh, weak };
+}
+
+function renderHome() {
+  const st = S.state, all = active(), on = all.filter((d) => d.online), r = st.router;
+  const { list, fresh, weak } = attention();
+  const [cls, title] = r.ok === false && !r.paused ? ["bad", "Can't read the router"]
+    : r.paused ? ["warn", "Router reading is paused"]
+    : st.scan.error ? ["warn", "The network scan has a problem"]
+    : fresh.length ? ["warn", `${plural(fresh.length, "device")} to review`] : ["ok", "All good"];
+  const sub = [`${on.length} online`, fresh.length && cls !== "warn" ? `${fresh.length} to review` : "", weak.length ? plural(weak.length, "weak signal") : ""];
+  $("#hero").className = `hero ${cls}`;
+  $("#hero").innerHTML = `<span class="hero-ic"><svg viewBox="0 0 24 24"><path d="${cls === "ok" ? "M5 12.5l4.5 4.5L19 7.5" : "M12 6v7M12 17.5h.01"}"/></svg></span>
+    <div><h2>${esc(title)}</h2><div class="hint">${esc(sub.filter(Boolean).join(" · "))}</div></div>`;
+  const tile = (label, v, note, go, c = "") => `<button class="tile ${c}" ${go}><span class="label">${esc(label)}</span><b>${v}</b><span class="hint">${esc(note)}</span></button>`;
+  const today = st.events.important.filter((e) => e.kind === "new" && Date.now() / 1000 - e.ts < 7 * 86400).length;
+  $("#tiles").innerHTML = `<button class="tile" id="net-tile" data-go="map"></button>`
+    + tile("Online", on.length, `of ${all.length} known`, 'data-go="devices" data-filter="online"')
+    + tile("To review", fresh.length, `${today} new this week`, 'data-go="review"', fresh.length ? "warn" : "")
+    + tile("Weak Wi-Fi", weak.length, weak.length ? `worst ${weak[0].rssi} dBm` : "every signal is fine", 'data-go="devices" data-filter="weak"', weak.length ? "warn" : "");
+  renderNetTile();
+  $("#attention").innerHTML = `<h2>Needs attention</h2>` + (list.map((i) => `<button class="line" ${i.go}><span class="ico ${i.c}">${svgIcon(i.icon)}</span>
+    <span class="main"><b>${esc(i.t)}</b><span class="hint">${esc(i.s)}</span></span><span class="chev">›</span></button>`).join("")
+    || `<div class="empty">Nothing needs your attention.</div>`);
+  const types = st.groups.map((g) => ({ g, all: all.filter((d) => d.group === g.id) })).filter((x) => x.all.length);
+  $("#home-types").innerHTML = `<h2>What's online</h2>` + types.map(({ g, all: l }) => {
+    const n = l.filter((d) => d.online).length;
+    return `<button class="line slim" data-go="devices" data-filter="all" data-type="${g.id}"><span class="ico" data-c="${g.color}">${svgIcon(g.icon, g.color)}</span>
+      <span class="main"><b>${esc(g.label)}</b></span><span class="num"><b>${n}</b> of ${l.length}</span></button>`;
+  }).join("");
+  paintVars($("#home-types"));
+  const recent = st.events.important.slice(0, 6);
+  $("#home-recent").innerHTML = `<div class="row between"><h2>Recent activity</h2><button class="btn small" data-go="activity">See all</button></div>`
+    + (recent.map((e) => evRow(e, when(e.ts))).join("") || `<div class="empty">Nothing yet.</div>`);
+}
+
+function renderNetTile() {
+  const el = $("#net-tile"), w = S.live?.ifaces?.wan;
+  if (!el) return;
+  el.innerHTML = `<span class="label">Internet now</span><b><i class="arrow-d">↓</i> ${fmtRate(w?.down)} <small>Mbps</small></b>
+    <span class="hint"><i class="arrow-u">↑</i> ${fmtRate(w?.up)} Mbps</span>${spark("wan")}`;
+}
+
+// links between views: data-go = view, data-filter / data-type = what to show there, data-to = where to scroll
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-go]");
+  if (!b) return;
+  const { go, filter, type, to, device } = b.dataset;
+  if (filter) {
+    S.devFilter = filter;
+    $("#search").value = type ? groupInfo(type).label : "";
+  }
+  if (device) { closeSheet(); setActivityFilter({ mac: device, q: "" }); }
+  goTo(go);
+  if (to) $(to).scrollIntoView({ behavior: "smooth" });
+});
 
 // ------------------------------------------------------------------ MAP
 const HUB_ORDER = ["wired", "2.4 GHz", "5 GHz", "5 GHz-2", "6 GHz", "6 GHz-2"];
@@ -195,6 +291,7 @@ let mapKey = "";
 const MAP_PREFS = ["labels", "ips", "traffic", "showOffline"];
 try {
   const p = JSON.parse(localStorage.getItem("mapPrefs") || "{}");
+  if (matchMedia("(max-width: 640px)").matches) S.ips = false; // small map: names first, addresses on request
   for (const k of MAP_PREFS) if (typeof p[k] === "boolean") S[k] = p[k];
 } catch (e) { /* private mode */ }
 function saveMapPrefs() {
@@ -498,7 +595,10 @@ function recordHistory(ifs) {
 
 function applyLive() {
   const lv = S.live;
-  if (!lv || !S.layout) return;
+  if (!lv) return;
+  if (S.view === "home") return renderNetTile();
+  if (S.view === "devices") return applyRates();
+  if (S.view !== "map" || !S.layout) return;
   const ifs = lv.ifaces || {}, dv = lv.devices || {};
   const wan = ifs.wan;
   $("#wan-d") && ($("#wan-d").textContent = wan ? `↓ ${fmtRate(wan.down)}` : "");
@@ -623,18 +723,77 @@ $("#zoom-reset").onclick = () => { fit(S.layout?.box); setVB(); };
 window.addEventListener("resize", () => { if (S.view === "map" && S.layout) { fit(S.layout.box); setVB(); } });
 
 // ------------------------------------------------------------------ DEVICES
-function devRow(d, extra = "") {
+const wide = matchMedia("(min-width: 900px)");
+wide.addEventListener("change", () => S.view === "devices" && renderDevices());
+const tags = (d) => `${d.retired ? '<span class="tag">retired</span>' : d.approved ? "" : '<span class="tag warn">new</span>'}${netTag(d)}${d.random_mac ? '<span class="tag">private MAC</span>' : ""}`;
+
+function bars(d, text) {
+  const v = signalOf(d);
+  if (v === null) return "";
+  const n = v > -55 ? 4 : v > -67 ? 3 : v > WEAK ? 2 : 1;
+  const c = v <= VERY_WEAK ? "bad" : v <= WEAK ? "warn" : "";
+  return `<span class="sig ${c}" title="${v} dBm"><svg viewBox="0 0 18 14" aria-hidden="true">${[0, 1, 2, 3].map((i) =>
+    `<rect class="${i < n ? "on" : ""}" x="${i * 4.6}" y="${10 - i * 3}" width="3.4" height="${4 + i * 3}" rx="1"/>`).join("")}</svg>${text ? `${v} dBm` : `<span class="sr">${v} dBm</span>`}</span>`;
+}
+const status = (d) => `<span class="dot ${d.online ? "on" : ""}"></span> ${d.online ? "online" : esc(ago(d.last_seen))}`;
+
+// one device on a narrow screen
+function devRow(d) {
   const g = groupInfo(d.group);
-  const kind = d.auto?.kind || "";
   const who = [d.owner, d.room].filter(Boolean).map(esc).join(", ");
-  const bits = [who && `<b>${who}</b>`, kind && esc(kind), d.ip && esc(d.ip), esc(linkLabel(d))].filter(Boolean).join(" · ");
-  const r = S.live?.devices?.[d.mac];
-  const rate = r && mbps(r.down + r.up) >= 0.05 ? `${fmtRate(r.down + r.up)} Mbps<br>` : "";
+  const bits = [who ? `<b>${who}</b>` : esc(d.auto?.kind || g.label), d.ip && esc(d.ip), esc(linkLabel(d))].filter(Boolean).join(" · ");
   return `<div class="dev" data-open="${d.mac}">
     <span class="ico" data-c="${g.color}">${svgIcon(iconFor(d), g.color)}</span>
-    <div class="main"><div class="n">${esc(d.name)}${d.retired ? '<span class="tag">retired</span>' : d.approved ? "" : '<span class="tag warn">new</span>'}${netTag(d)}${d.random_mac ? '<span class="tag">private MAC</span>' : ""}${extra}</div>
-    <div class="d">${bits}</div></div>
-    <div class="r">${rate}<span class="dot ${d.online ? "on" : ""}"></span> ${d.online ? "online" : esc(ago(d.last_seen))}</div></div>`;
+    <div class="main"><button class="n">${esc(d.name)}</button>${tags(d)}<div class="d">${bits}</div></div>
+    <div class="r"><div>${status(d)}</div>${bars(d, true)}<div class="rate" data-lr="${d.mac}"></div></div></div>`;
+}
+
+// and on a wide one: a table that sorts by any column
+const ipNum = (ip) => (ip || "").split(".").reduce((n, p) => n * 256 + (+p || 0), 0) || Infinity;
+const COLS = [
+  { k: "name", label: "Name", v: (d) => (d.name || "").toLowerCase() },
+  { k: "owner", label: "Owner", v: (d) => (d.owner || "").toLowerCase() || "\uffff" },
+  { k: "room", label: "Room", v: (d) => (d.room || "").toLowerCase() || "\uffff" },
+  { k: "kind", label: "Type", v: (d) => (d.auto?.kind || groupInfo(d.group).label).toLowerCase() },
+  { k: "ip", label: "IP address", v: (d) => ipNum(d.ip) },
+  { k: "conn", label: "Connection", v: (d) => linkLabel(d).toLowerCase() },
+  { k: "signal", label: "Signal", v: (d) => signalOf(d) ?? 1 },
+  { k: "seen", label: "Last seen", v: (d) => (d.online ? -Infinity : -(d.last_seen || 0)) },
+];
+function sorted(list) {
+  const { k, dir } = S.sort, v = COLS.find((c) => c.k === k).v;
+  return list.map((d) => [v(d), d]).sort(([a, x], [b, y]) =>
+    (a < b ? -dir : a > b ? dir : 0) || (x.name || "").localeCompare(y.name || "")).map(([, d]) => d);
+}
+function devTable(sections) {
+  const head = COLS.map((c) => `<th scope="col" class="c-${c.k}" ${S.sort.k === c.k ? `aria-sort="${S.sort.dir > 0 ? "ascending" : "descending"}"` : ""}>
+    <button data-sort="${c.k}">${c.label}<i>${S.sort.k === c.k ? (S.sort.dir > 0 ? "▲" : "▼") : ""}</i></button></th>`).join("");
+  const none = '<span class="none">–</span>';
+  const row = (d) => {
+    const g = groupInfo(d.group);
+    return `<tr data-open="${d.mac}" class="${d.online ? "" : "off"}"><td><div class="cell"><span class="ico" data-c="${g.color}">${svgIcon(iconFor(d), g.color)}</span>
+      <div class="main"><button class="n">${esc(d.name)}</button>${tags(d)}</div></div></td>
+      <td>${esc(d.owner) || none}</td><td>${esc(d.room) || none}</td><td>${esc(d.auto?.kind || g.label)}</td><td class="mono">${esc(d.ip) || none}</td>
+      <td>${esc(linkLabel(d))}</td><td>${bars(d, true) || none}</td><td class="nowrap">${status(d)} <span class="rate" data-lr="${d.mac}"></span></td></tr>`;
+  };
+  return `<div class="card table-card"><table class="devs"><thead><tr>${head}</tr></thead>${sections.map((s) => `<tbody>
+    ${s.label ? `<tr class="sec"><th colspan="${COLS.length}" scope="rowgroup"><div class="group-h"><i data-c="${s.color}"></i><b>${esc(s.label)}</b><span>${s.list.length}</span></div></th></tr>` : ""}
+    ${sorted(s.list).map(row).join("")}</tbody>`).join("")}</table></div>`;
+}
+$("#device-groups").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-sort]");
+  if (!b) return;
+  const k = b.dataset.sort;
+  S.sort = { k, dir: S.sort.k === k ? -S.sort.dir : 1 };
+  renderDevices();
+  $(`[data-sort="${k}"]`).focus();
+});
+function applyRates() {
+  const dv = S.live?.devices || {};
+  for (const el of $$("[data-lr]")) {
+    const r = dv[el.dataset.lr];
+    el.textContent = r && mbps(r.down + r.up) >= 0.05 ? `${fmtRate(r.down + r.up)} Mbps ` : "";
+  }
 }
 
 const netTag = (d) => (d.other_net ? `<span class="tag net">${d.guest ? "guest network" : "other network"}</span>` : "");
@@ -645,35 +804,40 @@ function matches(d, q) {
   return q.toLowerCase().split(/\s+/).every((w) => hay.includes(w));
 }
 
+const FILTERS = [
+  ["online", "Online", (d) => !d.retired && d.online],
+  ["all", "All", (d) => !d.retired],
+  ["new", "To review", (d) => !d.retired && !d.approved],
+  ["weak", "Weak Wi-Fi", isWeak],
+  ["retired", "Retired", (d) => !!d.retired],
+];
 function renderDevices() {
   const st = S.state, q = $("#search").value.trim();
-  const retired = S.devFilter === "retired";
-  let devs = st.devices.filter((d) => !!d.retired === retired && matches(d, q));
-  if (S.devFilter === "online") devs = devs.filter((d) => d.online);
-  if (S.devFilter === "new") devs = devs.filter((d) => !d.approved);
-  $("#dev-count").textContent = `${devs.length} device${devs.length === 1 ? "" : "s"}`;
+  $("#dev-filter").innerHTML = FILTERS.map(([k, label, has]) => `<button data-f="${k}" class="${S.devFilter === k ? "on" : ""}" aria-pressed="${S.devFilter === k}">${label} <span>${st.devices.filter(has).length}</span></button>`).join("");
+  const has = FILTERS.find(([k]) => k === S.devFilter)[2];
+  const devs = st.devices.filter((d) => has(d) && matches(d, q));
+  $("#dev-count").textContent = plural(devs.length, "device") + (q ? ` matching “${q}”` : "");
   const by = S.groupBy;
-  const sections = by === "type" ? st.groups.map((g) => ({ ...g, has: (d) => d.group === g.id }))
+  const sections = (by === "none" ? [{ label: "", has: () => true }]
+    : by === "type" ? st.groups.map((g) => ({ ...g, has: (d) => d.group === g.id }))
     : [...used(by).map((v) => ({ label: v, color: "#38bdf8", has: (d) => d[by] === v })),
-      { label: by === "room" ? "No room yet" : "No owner yet", color: "#94a3b8", has: (d) => !d[by] }];
-  const html = sections.map((g) => {
-    const list = devs.filter(g.has).sort((a, b) => (b.online - a.online) || (a.name || "").localeCompare(b.name || ""));
-    if (!list.length) return "";
-    return `<div class="card group"><div class="group-h"><i data-c="${g.color}"></i><b>${esc(g.label)}</b><span>${list.length}</span></div>
-      ${list.map((d) => devRow(d)).join("")}</div>`;
-  }).join("");
-  $("#device-groups").innerHTML = html || `<div class="card empty">No devices match.</div>`;
+      { label: by === "room" ? "No room yet" : "No owner yet", color: "#94a3b8", has: (d) => !d[by] }])
+    .map((s) => ({ ...s, list: devs.filter(s.has) })).filter((s) => s.list.length);
+  $("#device-groups").innerHTML = !sections.length ? `<div class="card empty">${S.devFilter === "weak" && !q ? "Every Wi-Fi device has a good signal." : "No devices match."}</div>`
+    : wide.matches ? devTable(sections)
+    : sections.map((s) => `<div class="card group">${s.label ? `<div class="group-h"><i data-c="${s.color}"></i><b>${esc(s.label)}</b><span>${s.list.length}</span></div>` : ""}
+      ${s.list.sort((a, b) => (b.online - a.online) || (a.name || "").localeCompare(b.name || "")).map(devRow).join("")}</div>`).join("");
   paintVars($("#device-groups"));
+  applyRates();
 }
 function paintVars(root) {
   $$(".group-h i", root).forEach((i) => (i.style.background = i.dataset.c));
-  $$(".ico", root).forEach((i) => (i.style.background = i.dataset.c + "22"));
+  $$(".ico[data-c]", root).forEach((i) => (i.style.background = i.dataset.c + "22"));
 }
 $("#search").addEventListener("input", renderDevices);
 $("#dev-filter").addEventListener("click", (e) => {
   const b = e.target.closest("button"); if (!b) return;
   S.devFilter = b.dataset.f;
-  $$("#dev-filter button").forEach((x) => x.classList.toggle("on", x === b));
   renderDevices();
 });
 $("#dev-group").addEventListener("click", (e) => {
@@ -682,7 +846,7 @@ $("#dev-group").addEventListener("click", (e) => {
   renderDevices();
 });
 function setGroupBy(g) {
-  S.groupBy = ["type", "room", "owner"].includes(g) ? g : "type";
+  S.groupBy = ["type", "room", "owner", "none"].includes(g) ? g : "type";
   $$("#dev-group button").forEach((x) => x.classList.toggle("on", x.dataset.g === S.groupBy));
   try { localStorage.setItem("groupBy", S.groupBy); } catch (e) { /* private mode */ }
 }
@@ -784,34 +948,100 @@ function renderChoices() {
 }
 
 // ------------------------------------------------------------------ ACTIVITY
-const PAGE = 150;
-function shownEvents() {
-  const latest = S.state.events[S.evFilter], older = S.older[S.evFilter];
-  const last = latest.length ? latest[latest.length - 1].id : Infinity;
-  return [...latest, ...older.filter((e) => e.id < last)];
+// A merged device's older events carry its other address.
+function devOf(mac) {
+  return mac && (byMac()[mac] || S.state.devices.find((d) => (d.merged || []).some((m) => m.mac === mac)));
 }
-async function loadOlder() {
-  const f = S.evFilter, shown = shownEvents();
-  const j = await api(`/api/events?filter=${f}&before=${shown[shown.length - 1].id}`);
-  // keep what is on screen too: new events push the latest page along
-  S.older[f] = [...shown, ...j.events];
-  S.olderDone[f] = j.events.length < PAGE;
+function evRow(e, time) {
+  const d = devOf(e.mac);
+  return `<div class="ev ${esc(e.kind)}"><time>${esc(time)}</time><span class="k ${esc(e.kind)}"></span>
+    ${d ? `<button class="t" data-open="${d.mac}">${esc(e.text)}</button>` : `<span class="t">${esc(e.text)}</span>`}</div>`;
+}
+
+// The newest events come with the page state. Searches and older pages are fetched and kept in act.extra.
+const filtered = () => !!(S.act.q || S.act.mac);
+function shownEvents() {
+  const latest = filtered() ? [] : S.state.events[S.evFilter];
+  const last = latest.length ? latest[latest.length - 1].id : Infinity;
+  return [...latest, ...S.act.extra.filter((e) => e.id < last)];
+}
+async function fetchEvents(older) {
+  const a = S.act, token = ++a.token, shown = older ? shownEvents() : [];
+  const p = new URLSearchParams({ filter: S.evFilter });
+  if (a.q) p.set("q", a.q);
+  if (a.mac) p.set("mac", a.mac);
+  if (shown.length) p.set("before", shown[shown.length - 1].id);
+  const j = await api(`/api/events?${p}`);
+  if (token !== a.token) return; // the search changed meanwhile
+  a.extra = [...shown, ...j.events];
+  a.more = j.more;
+  a.version = S.version;
+  a.paged = !!older;
+}
+const loadOlder = () => fetchEvents(true);
+async function setActivityFilter(o) {
+  Object.assign(S.act, { extra: [], more: null, paged: false, token: S.act.token + 1 }, o);
+  $("#ev-search").value = S.act.q;
+  try { if (filtered()) await fetchEvents(); } catch (e) { S.act.more = false; }
+  if (S.view === "activity") renderEvents();
+}
+
+// One day's events, newest first, with a device's many on/off events folded into one line.
+function foldDay(evs) {
+  const runs = {};
+  for (const e of evs) if (e.mac && (e.kind === "online" || e.kind === "offline")) (runs[(devOf(e.mac) || e).mac] ||= []).push(e);
+  const out = [], done = new Set();
+  for (const e of evs) {
+    const mac = e.kind === "online" || e.kind === "offline" ? (devOf(e.mac) || e).mac : null, run = mac && runs[mac];
+    if (!run || run.length < 3) out.push({ e });
+    else if (!done.has(mac)) { done.add(mac); out.push({ e, run, mac }); }
+  }
+  return out;
 }
 function renderEvents() {
-  const macs = byMac();
-  const evs = shownEvents();
-  const f = S.evFilter;
-  $("#older").hidden = S.olderDone[f] ?? S.state.events[f].length < PAGE;
-  $("#events").innerHTML = evs.length ? evs.map((e) => `<div class="ev"><time>${esc(when(e.ts))}</time><span class="k ${esc(e.kind)}"></span>
-    <span class="t ${e.mac && macs[e.mac] ? "click" : ""}" ${e.mac && macs[e.mac] ? `data-open="${e.mac}"` : ""}>${esc(e.text)}</span></div>`).join("")
-    : `<div class="empty">Nothing yet.</div>`;
+  const evs = shownEvents(), a = S.act;
+  const devs = [...S.state.devices].sort((x, y) => (x.name || "").localeCompare(y.name || ""));
+  const opts = `<option value="">Every device</option>` + devs.map((d) => `<option value="${d.mac}" ${a.mac === d.mac ? "selected" : ""}>${esc(d.name)}${d.ip ? ` (${esc(d.ip)})` : ""}</option>`).join("");
+  const sel = $("#ev-device");
+  if (sel !== document.activeElement && sel._opts !== opts) { sel.innerHTML = opts; sel._opts = opts; }
+  sel.value = a.mac;
+  $("#older").hidden = !(a.more ?? (!filtered() && evs.length >= PAGE));
+  const days = [];
+  for (const e of evs) {
+    const day = new Date(e.ts * 1000).toDateString();
+    if (days[days.length - 1]?.day !== day) days.push({ day, evs: [] });
+    days[days.length - 1].evs.push(e);
+  }
+  $("#events").innerHTML = days.map(({ day, evs: l }) => `<h3 class="day">${esc(dayName(l[0].ts))}</h3>` + foldDay(l).map(({ e, run, mac }) => {
+    if (!run) return evRow(e, clock(e.ts));
+    const key = `${day}|${mac}`, open = S.openRuns.has(key), d = devOf(mac), name = d ? d.name : e.text.replace(/ (came online|went offline).*$/, "");
+    return `<div class="ev run"><time>${esc(clock(e.ts))}</time><span class="k ${esc(e.kind)}"></span>
+      <button class="t" data-run="${esc(key)}" aria-expanded="${open}"><b>${esc(name)}</b> came and went <span class="hint">${run.length} changes, ${esc(clock(run[run.length - 1].ts))}–${esc(clock(run[0].ts))} · ${open ? "hide" : "show"}</span></button></div>
+      ${open ? `<div class="run-list">${run.map((x) => evRow(x, clock(x.ts))).join("")}</div>` : ""}`;
+  }).join("")).join("") || `<div class="empty">${filtered() ? "Nothing matches." : "Nothing yet."}</div>`;
 }
+const PAGE = 150;
+$("#events").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-run]");
+  if (!b) return;
+  const k = b.dataset.run;
+  S.openRuns.has(k) ? S.openRuns.delete(k) : S.openRuns.add(k);
+  renderEvents();
+  $(`[data-run="${CSS.escape(k)}"]`)?.focus();
+});
 $("#ev-filter").addEventListener("click", (e) => {
   const b = e.target.closest("button"); if (!b) return;
   S.evFilter = b.dataset.f;
   $$("#ev-filter button").forEach((x) => x.classList.toggle("on", x === b));
-  renderEvents();
+  setActivityFilter({});
 });
+let searchTimer = null;
+$("#ev-search").addEventListener("input", (e) => {
+  clearTimeout(searchTimer);
+  const q = e.target.value;
+  searchTimer = setTimeout(() => setActivityFilter({ q: q.trim() ? q : "" }), 250);
+});
+$("#ev-device").addEventListener("change", (e) => setActivityFilter({ mac: e.target.value }));
 
 // ------------------------------------------------------------------ ROUTER
 function renderRouter() {
@@ -910,14 +1140,21 @@ function renderSheet(d) {
     <div class="form-row"><label class="toggle"><input type="checkbox" id="f-approved" ${d.approved ? "checked" : ""}> Approved (I know this device)</label></div>
     <div class="actions"><button class="btn primary" id="f-save">Save</button><span class="hint" id="f-msg"></span></div>
 
-    <h3>Details</h3><dl class="kv">
+    <h3>Now</h3><dl class="kv">
       ${kv("Status", d.online ? '<span class="tag good">online</span>' : `offline · last seen ${esc(when(d.last_seen))}`)}
       ${kv("IP address", esc(d.ip || "–") + netTag(d))}
+      ${kv("Connection", esc(linkLabel(d)) + (d.mesh_parent ? ` via ${esc(byMac()[d.mesh_parent]?.name || d.mesh_parent)}` : ""))}
+      ${kv("Signal", signalOf(d) !== null ? `${bars(d, true)}${isWeak(d) ? ` <span class="tag ${d.rssi <= VERY_WEAK ? "bad" : "warn"}">${d.rssi <= VERY_WEAK ? "very weak" : "weak"}</span>` : ""}` : "")}
+    </dl>
+
+    <h3>Recent history</h3>
+    ${(d.events || []).slice(0, 6).map((e) => `<div class="ev"><time>${esc(when(e.ts))}</time><span class="k ${esc(e.kind)}"></span><span class="t">${esc(e.text)}</span></div>`).join("") || '<div class="hint">–</div>'}
+    ${(d.events || []).length > 6 ? `<div class="actions"><button class="btn small" data-go="activity" data-device="${d.mac}">All its activity</button></div>` : ""}
+
+    <details class="fold"><summary>Technical details</summary><dl class="kv">
       ${kv("MAC", `<span class="mono">${esc(macNow(d))}</span>${d.random_mac ? ' <span class="tag">private / random</span>' : ""}`)}
       ${kv("Vendor", esc(d.vendor || (d.random_mac ? "Hidden by a private MAC" : "Unknown")))}
       ${kv("Model", esc(d.model || ""))}
-      ${kv("Connection", esc(linkLabel(d)) + (d.mesh_parent ? ` via ${esc(byMac()[d.mesh_parent]?.name || d.mesh_parent)}` : ""))}
-      ${kv("Signal", d.rssi ? `${d.rssi} dBm` : "")}
       ${kv("Link rate", d.link_tx ? `${d.link_tx} / ${d.link_rx ?? "–"} Mbps` : "")}
       ${kv("Traffic now", live ? `↓ ${fmtRate(live.down)} · ↑ ${fmtRate(live.up)} Mbps` : "")}
       ${kv("First seen", esc(when(d.first_seen)))}
@@ -942,11 +1179,9 @@ function renderSheet(d) {
 
     <h3>Addresses used</h3>
     <dl class="kv">${(d.ips || []).map((i) => `<dt class="mono">${esc(i.ip)}</dt><dd>${esc(when(i.first_seen))} → ${esc(when(i.last_seen))}</dd>`).join("") || "<dd>–</dd>"}</dl>
+    </details>
 
-    <h3>History</h3>
-    ${(d.events || []).map((e) => `<div class="ev"><time>${esc(when(e.ts))}</time><span class="k ${esc(e.kind)}"></span><span class="t">${esc(e.text)}</span></div>`).join("") || '<div class="hint">–</div>'}
-
-    ${d.is_router ? "" : `<h3>Same device?</h3>
+    ${d.is_router ? "" : `<details class="fold"><summary>Merge, retire or remove</summary><h3>Same device?</h3>
     <div class="hint">Phones sometimes return with a new private MAC, and laptops have separate Wi-Fi and wired cards. Merging keeps one entry with both histories. You can split it again.</div>
     ${(d.merged || []).map((m) => `<div class="merged"><span class="mono">${esc(m.mac)}</span> <span class="hint">${esc(m.name || "")}</span><button class="btn small" data-split="${m.mac}">Split</button></div>`).join("")}
     ${d.is_self || d.mesh_node ? "" : `<div class="row merge-row"><select id="f-into" aria-label="Merge into"><option value="">Merge into…</option>${mergeTargets(d).map((o) =>
@@ -955,7 +1190,8 @@ function renderSheet(d) {
     <h3>No longer in use?</h3>
     <div class="hint">${d.retired ? "Retired: hidden from the lists and the map, with its history kept." : "Retiring hides a device but keeps its details and history. If it ever comes back, you get an alert."}</div>
     <div class="actions">${d.retired ? '<button class="btn small" id="f-retire">Bring back</button>' : `<button class="btn small" id="f-retire" ${d.online ? "disabled" : ""}>Retire</button>`}
-      <button class="btn danger small" id="f-forget">Remove from inventory</button></div>`}`;
+      <button class="btn danger small" id="f-forget">Remove from inventory</button></div></details>`}`;
+  $$("#sh-body .fold").forEach((el, i) => { el.open = !!S.folds[i]; el.ontoggle = () => (S.folds[i] = el.open); });
 
   $("#f-save").onclick = async () => {
     const g = $("#f-group").value;
@@ -1007,11 +1243,12 @@ function startLive() {
   liveTimer = setInterval(loadLive, ms);
 }
 (async () => {
-  let v = "map";
-  try { v = localStorage.getItem("view") || "map"; } catch (e) { /* ignore */ }
+  let v = "home";
+  try { v = sessionStorage.getItem("view") || "home"; } catch (e) { /* ignore */ }
   try { setGroupBy(localStorage.getItem("groupBy")); } catch (e) { /* ignore */ }
   await loadState(true);
-  showView(["map", "devices", "review", "activity", "router"].includes(v) ? v : "map");
+  if (!S.state) { setTimeout(() => location.reload(), 10000); return; } // the app is still starting
+  showView(["home", "map", "devices", "review", "activity", "router"].includes(v) ? v : "home");
   startLive();
   setInterval(() => loadState(false), 15000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) { loadState(false); loadLive(); } });

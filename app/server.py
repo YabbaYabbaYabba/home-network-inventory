@@ -14,6 +14,7 @@ import io
 import json
 import logging
 import time
+from urllib.parse import urlsplit
 
 from aiohttp import web
 
@@ -75,17 +76,19 @@ def inv(request: web.Request) -> Inventory:
 
 
 EVENT_PAGE = 150
-EDITABLE = ("label", "group", "notes", "approved", "owner", "room", "via", "retired")
+EDITABLE = ("label", "group", "notes", "approved", "owner", "room", "via", "retired", "watch", "url")
 PUBLIC_FIELDS = ("mac", "ip", "online", "first_seen", "last_seen", "vendor", "random_mac", "conn", "label",
                  "notes", "approved", "group_manual", "auto", "model", "name", "mesh_parent", "mesh_node",
                  "is_router", "is_self", "maybe_same", "owner", "room", "via", "retired", "active_mac",
-                 "poor_name", "suggest", "noun", "indirect")
+                 "poor_name", "suggest", "noun", "indirect", "watch", "down", "url")
 
 
 def device_json(i: Inventory, d: dict, full: bool = False) -> dict:
     out = {k: d.get(k) for k in PUBLIC_FIELDS}
     out["group"] = i.group_of(d)
     out["other_net"] = i.other_network(d)
+    out["page"] = i.web_page(d)
+    out["can_wake"] = bool(i.can_wake(d)) and not d.get("is_router") and not d.get("is_self")
     out["merged"] = [{"mac": m, "name": s.get("name")} for m, s in (d.get("merged") or {}).items()]
     r = (d.get("signals") or {}).get("router") or {}
     out.update(rssi=r.get("rssi"), link_tx=r.get("link_tx"), link_rx=r.get("link_rx"),
@@ -126,9 +129,12 @@ async def h_state(request: web.Request):
         "scan": i.sstate,
         "baseline": i.baseline,
         "events": {"all": i.store.events(EVENT_PAGE), "important": i.store.events(EVENT_PAGE, kinds=IMPORTANT)},
-        "settings": {k: CFG[k] for k in ("scan_seconds", "clients_seconds", "offline_after", "port_probe",
+        "settings": {k: i.cfg[k] for k in ("scan_seconds", "clients_seconds", "offline_after", "port_probe",
                                          "mdns", "ssdp", "netbios", "device_traffic", "live_seconds")}
-                    | {"alerts": bool(CFG["alert_webhook"])},
+                    | {k: i.cfg[k] for k in ("alert_new", "alert_watch")}
+                    # the address itself stays on the server: for ntfy, Slack and Discord it works like a password
+                    | {"alerts": urlsplit(i.cfg["alert_webhook"]).hostname or None, "alert_state": i.alert_state,
+                       "changed": sorted(i.saved)},
     })
 
 
@@ -197,6 +203,76 @@ async def h_merge(request: web.Request):
     except ValueError as e:
         return web.json_response({"error": str(e)}, status=400)
     return web.json_response(device_json(i, d, full=True))
+
+
+async def h_settings(request: web.Request):
+    i = inv(request)
+    body = await _body(request)
+    action = body.pop("action", None)
+    if action == "test":
+        if not i.cfg["alert_webhook"]:
+            return web.json_response({"error": "Set an alert address first."}, status=400)
+        error = await i._webhook("test", None, "Test alert from Home Network Inventory. Alerts are working.")
+        return web.json_response({"error": error}, status=502) if error else web.json_response({"ok": True})
+    try:
+        i.reset_settings() if action == "reset" else i.change_settings(body)
+    except ValueError as e:
+        return web.json_response({"error": str(e)}, status=400)
+    return web.json_response({"ok": True})
+
+
+async def h_wake(request: web.Request):
+    i = inv(request)
+    mac = request.match_info["mac"].upper()
+    if mac not in i.devices:
+        raise web.HTTPNotFound()
+    try:
+        i.wake(mac)
+    except ValueError as e:
+        return web.json_response({"error": str(e)}, status=400)
+    return web.json_response({"ok": True})
+
+
+WEAK = -75  # dBm; the page uses the same limit
+
+
+async def h_wifi(request: web.Request):
+    """Every device's signal over the last 24 hours: average, lowest, share of the time it was weak, hourly points."""
+    i = inv(request)
+    now = time.time()
+    out: dict[str, dict] = {}
+    for r in i.store.signals(now - 86400, 900):
+        mac = i.resolve(r["mac"])
+        if mac not in i.devices:
+            continue
+        o = out.setdefault(mac, {"n": 0, "total": 0, "lo": 0, "weak": 0, "slots": 0, "hours": {}})
+        o["n"] += r["n"]
+        o["total"] += r["total"]
+        o["lo"] = min(o["lo"], r["lo"])
+        o["slots"] += 1
+        o["weak"] += r["total"] / r["n"] <= WEAK
+        h = o["hours"].setdefault(r["t"] // 3600 * 3600, [0, 0])
+        h[0] += r["total"]
+        h[1] += r["n"]
+    return web.json_response({"now": now, "devices": {m: {
+        "avg": round(o["total"] / o["n"]), "lo": o["lo"], "weak": round(o["weak"] / o["slots"], 3),
+        "points": [[t, round(a / n)] for t, (a, n) in sorted(o["hours"].items())]} for m, o in out.items()}})
+
+
+async def h_device_wifi(request: web.Request):
+    i = inv(request)
+    d = i.devices.get(request.match_info["mac"].upper())
+    if not d:
+        raise web.HTTPNotFound()
+    days = {"1": 1, "7": 7, "30": 30}.get(request.query.get("days", "1"), 1)
+    step = {1: 900, 7: 3600, 30: 4 * 3600}[days]
+    now = time.time()
+    slots: dict[int, dict] = {}
+    for r in i.store.signals(now - days * 86400, step, i.macs_of(d)):
+        o = slots.setdefault(r["t"], {"n": 0, "total": 0, "lo": 0, "hi": -200})
+        o.update(n=o["n"] + r["n"], total=o["total"] + r["total"], lo=min(o["lo"], r["lo"]), hi=max(o["hi"], r["hi"]))
+    return web.json_response({"now": now, "days": days, "step": step, "points": [
+        [t, round(o["total"] / o["n"], 1), o["lo"], o["hi"]] for t, o in sorted(slots.items())]})
 
 
 async def h_forget(request: web.Request):
@@ -338,6 +414,10 @@ def make_app() -> web.Application:
     r.add_get("/api/events", h_events)
     r.add_get("/api/device/{mac}", h_device)
     r.add_post("/api/device/{mac}/{action:merge|split}", h_merge)
+    r.add_get("/api/device/{mac}/wifi", h_device_wifi)
+    r.add_get("/api/wifi", h_wifi)
+    r.add_post("/api/settings", h_settings)
+    r.add_post("/api/device/{mac}/wake", h_wake)
     r.add_post("/api/device/{mac}", h_update)
     r.add_post("/api/device/{mac}/forget", h_forget)
     r.add_post("/api/device/{mac}/probe", h_probe)

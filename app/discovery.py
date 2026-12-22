@@ -81,6 +81,22 @@ def iface_for_ip(ip: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+# ---------------------------------------------------------------- Wake-on-LAN
+
+def magic_packet(mac: str) -> bytes:
+    return b"\xff" * 6 + bytes.fromhex(mac.replace(":", "")) * 16
+
+
+def wake(macs: list[str], broadcast: str, local_ip: str) -> None:
+    """Send the Wake-on-LAN packet. Broadcast is a socket option, so this needs no extra privileges."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.bind((local_ip, 0))  # out of the home network's card, not a Docker or VPN one
+        for _ in range(3):
+            for mac in macs:
+                s.sendto(magic_packet(mac), (broadcast, 9))
+
+
 # ---------------------------------------------------------------- presence sweep
 
 def _send_probes(hosts: list[str]) -> None:

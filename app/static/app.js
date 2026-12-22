@@ -17,6 +17,9 @@ const ICONS = {
   question: "M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z",
   globe: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM2 12h20M12 2a15 15 0 0 1 0 20M12 2a15 15 0 0 0 0 20",
   wifi: "M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0M2 9a15 15 0 0 1 20 0M12 19.5h.01",
+  bell: "M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 21h4",
+  open: "M14 4h6v6M20 4l-9 9M18 14v6H4V6h6",
+  power: "M12 3v9M6.5 7a8 8 0 1 0 11 0",
   wired: "M4 4h16v11H4zM8 15v5h8v-5M8 8v3M12 8v3M16 8v3",
   mesh: "M3 15a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 13V8M8.5 6.5a5 5 0 0 1 7 0M6 4a8.5 8.5 0 0 1 12 0",
 };
@@ -27,7 +30,7 @@ const S = {
   devFilter: "online", evFilter: "important", hidden: new Set(),
   groupBy: "type", sort: { k: "name", dir: 1 }, drafts: {},
   act: { q: "", mac: "", extra: [], more: null, token: 0 }, openRuns: new Set(),
-  showOffline: false, labels: true, ips: true, traffic: true, hover: null, folds: [],
+  showOffline: false, labels: true, ips: true, traffic: true, hover: null, folds: [], wifi: null,
 };
 const byMac = () => Object.fromEntries((S.state?.devices || []).map((d) => [d.mac, d]));
 const groupInfo = (id) => (S.state?.groups || []).find((g) => g.id === id) || { id, label: id, color: "#94a3b8", icon: "question" };
@@ -182,6 +185,11 @@ document.addEventListener("click", async (e) => {
     if (act === "trust") await api("/api/router", { action: "trust_cert" });
     if (act === "resume") await api("/api/router", { action: "resume" });
     if (act === "pause") await api("/api/router", { action: "pause", minutes: 15 });
+    if (act === "alert-save") { await api("/api/settings", { alert_webhook: $("#hook").value }); $("#hook").value = ""; }
+    if (act === "alert-remove" && confirm("Stop sending alerts to this address?")) await api("/api/settings", { alert_webhook: "" });
+    if (act === "alert-test") { await api("/api/settings", { action: "test" }); b.textContent = "Sent"; await new Promise((r) => setTimeout(r, 1500)); }
+    if (act === "settings-reset" && confirm("Go back to the settings in .env, including its alert address?")) await api("/api/settings", { action: "reset" });
+    if (act === "unwatch") await api(`/api/device/${b.dataset.mac}`, { watch: false });
     if (act === "scan") await api("/api/router", { action: "scan" });
     if (act === "keep") await saveDraft(b.dataset.mac);
     if (act === "same") await api(`/api/device/${b.dataset.mac}/merge`, { into: b.dataset.into });
@@ -217,10 +225,11 @@ function attention() {
   const odd = all.filter((d) => d.indirect && d.online);
   const gone = all.filter((d) => d.approved && isGone(d));
   const poor = all.filter((d) => d.approved && d.poor_name && !isGone(d));
+  for (const d of all.filter((d) => d.down && d.watch)) out.push({ icon: iconFor(d), c: "bad", t: `${d.name} is offline`, s: `Last seen ${ago(d.last_seen)}`, go: `data-open="${d.mac}"` });
   if (fresh.length) out.push({ icon: "question", c: "warn", t: `${plural(fresh.length, "device")} to review`, s: names(fresh), go: 'data-go="review"' });
   for (const d of weak.slice(0, 3)) out.push({ icon: "wifi", c: d.rssi <= VERY_WEAK ? "bad" : "warn", t: `${d.name} has a ${d.rssi <= VERY_WEAK ? "very weak" : "weak"} signal`,
     s: [`${d.rssi} dBm`, connLabel(d.conn), d.room].filter(Boolean).join(" · "), go: `data-open="${d.mac}"` });
-  if (weak.length > 3) out.push({ icon: "wifi", c: "warn", t: `${weak.length - 3} more with a weak signal`, s: names(weak.slice(3)), go: 'data-go="devices" data-filter="weak"' });
+  if (weak.length > 3) out.push({ icon: "wifi", c: "warn", t: `${weak.length - 3} more with a weak signal`, s: names(weak.slice(3)), go: 'data-go="devices" data-filter="wifi"' });
   if (odd.length === 1) out.push({ icon: "wired", c: "info", t: `${odd[0].name} is probably behind an extender`, s: "Choose which one it connects through", go: `data-open="${odd[0].mac}"` });
   else if (odd.length) out.push({ icon: "wired", c: "info", t: `${odd.length} devices are probably behind an extender`, s: names(odd), go: 'data-go="devices" data-filter="online"' });
   if (gone.length) out.push({ icon: "question", c: "info", t: `${plural(gone.length, "device")} not seen for two weeks`, s: names(gone), go: 'data-go="review" data-to="#gone-card"' });
@@ -231,11 +240,13 @@ function attention() {
 function renderHome() {
   const st = S.state, all = active(), on = all.filter((d) => d.online), r = st.router;
   const { list, fresh, weak } = attention();
+  const down = all.filter((d) => d.down && d.watch);
   const [cls, title] = r.ok === false && !r.paused ? ["bad", "Can't read the router"]
+    : down.length ? ["bad", down.length === 1 ? `${down[0].name} is offline` : `${down.length} watched devices are offline`]
     : r.paused ? ["warn", "Router reading is paused"]
     : st.scan.error ? ["warn", "The network scan has a problem"]
     : fresh.length ? ["warn", `${plural(fresh.length, "device")} to review`] : ["ok", "All good"];
-  const sub = [`${on.length} online`, fresh.length && cls !== "warn" ? `${fresh.length} to review` : "", weak.length ? plural(weak.length, "weak signal") : ""];
+  const sub = [`${on.length} online`, fresh.length && !title.endsWith("to review") ? `${fresh.length} to review` : "", weak.length ? plural(weak.length, "weak signal") : ""];
   $("#hero").className = `hero ${cls}`;
   $("#hero").innerHTML = `<span class="hero-ic"><svg viewBox="0 0 24 24"><path d="${cls === "ok" ? "M5 12.5l4.5 4.5L19 7.5" : "M12 6v7M12 17.5h.01"}"/></svg></span>
     <div><h2>${esc(title)}</h2><div class="hint">${esc(sub.filter(Boolean).join(" · "))}</div></div>`;
@@ -244,7 +255,7 @@ function renderHome() {
   $("#tiles").innerHTML = `<button class="tile" id="net-tile" data-go="map"></button>`
     + tile("Online", on.length, `of ${all.length} known`, 'data-go="devices" data-filter="online"')
     + tile("To review", fresh.length, `${today} new this week`, 'data-go="review"', fresh.length ? "warn" : "")
-    + tile("Weak Wi-Fi", weak.length, weak.length ? `worst ${weak[0].rssi} dBm` : "every signal is fine", 'data-go="devices" data-filter="weak"', weak.length ? "warn" : "");
+    + tile("Weak Wi-Fi", weak.length, weak.length ? `worst ${weak[0].rssi} dBm` : "every signal is fine", 'data-go="devices" data-filter="wifi"', weak.length ? "warn" : "");
   renderNetTile();
   $("#attention").innerHTML = `<h2>Needs attention</h2>` + (list.map((i) => `<button class="line" ${i.go}><span class="ico ${i.c}">${svgIcon(i.icon)}</span>
     <span class="main"><b>${esc(i.t)}</b><span class="hint">${esc(i.s)}</span></span><span class="chev">›</span></button>`).join("")
@@ -725,15 +736,16 @@ window.addEventListener("resize", () => { if (S.view === "map" && S.layout) { fi
 // ------------------------------------------------------------------ DEVICES
 const wide = matchMedia("(min-width: 900px)");
 wide.addEventListener("change", () => S.view === "devices" && renderDevices());
-const tags = (d) => `${d.retired ? '<span class="tag">retired</span>' : d.approved ? "" : '<span class="tag warn">new</span>'}${netTag(d)}${d.random_mac ? '<span class="tag">private MAC</span>' : ""}`;
+const openLink = (d) => (d.page && d.online ? `<a class="open" href="${esc(d.page)}" target="_blank" rel="noopener noreferrer" title="Open its web page" aria-label="Open the web page of ${esc(d.name)}">${svgIcon("open")}</a>` : "");
+const tags = (d) => `${d.watch ? `<span class="bell" title="You get an alert if it goes offline">${svgIcon("bell")}<span class="sr">Alerts on</span></span>` : ""}${d.retired ? '<span class="tag">retired</span>' : d.approved ? "" : '<span class="tag warn">new</span>'}${netTag(d)}${d.random_mac ? '<span class="tag">private MAC</span>' : ""}`;
 
 function bars(d, text) {
   const v = signalOf(d);
   if (v === null) return "";
   const n = v > -55 ? 4 : v > -67 ? 3 : v > WEAK ? 2 : 1;
   const c = v <= VERY_WEAK ? "bad" : v <= WEAK ? "warn" : "";
-  return `<span class="sig ${c}" title="${v} dBm"><svg viewBox="0 0 18 14" aria-hidden="true">${[0, 1, 2, 3].map((i) =>
-    `<rect class="${i < n ? "on" : ""}" x="${i * 4.6}" y="${10 - i * 3}" width="3.4" height="${4 + i * 3}" rx="1"/>`).join("")}</svg>${text ? `${v} dBm` : `<span class="sr">${v} dBm</span>`}</span>`;
+  return `<span class="sig ${c}" title="${dbm(v)} dBm"><svg viewBox="0 0 18 14" aria-hidden="true">${[0, 1, 2, 3].map((i) =>
+    `<rect class="${i < n ? "on" : ""}" x="${i * 4.6}" y="${10 - i * 3}" width="3.4" height="${4 + i * 3}" rx="1"/>`).join("")}</svg>${text ? `${dbm(v)} dBm` : `<span class="sr">${dbm(v)} dBm</span>`}</span>`;
 }
 const status = (d) => `<span class="dot ${d.online ? "on" : ""}"></span> ${d.online ? "online" : esc(ago(d.last_seen))}`;
 
@@ -772,7 +784,7 @@ function devTable(sections) {
   const row = (d) => {
     const g = groupInfo(d.group);
     return `<tr data-open="${d.mac}" class="${d.online ? "" : "off"}"><td><div class="cell"><span class="ico" data-c="${g.color}">${svgIcon(iconFor(d), g.color)}</span>
-      <div class="main"><button class="n">${esc(d.name)}</button>${tags(d)}</div></div></td>
+      <div class="main"><button class="n">${esc(d.name)}</button>${tags(d)}${openLink(d)}</div></div></td>
       <td>${esc(d.owner) || none}</td><td>${esc(d.room) || none}</td><td>${esc(d.auto?.kind || g.label)}</td><td class="mono">${esc(d.ip) || none}</td>
       <td>${esc(linkLabel(d))}</td><td>${bars(d, true) || none}</td><td class="nowrap">${status(d)} <span class="rate" data-lr="${d.mac}"></span></td></tr>`;
   };
@@ -808,12 +820,14 @@ const FILTERS = [
   ["online", "Online", (d) => !d.retired && d.online],
   ["all", "All", (d) => !d.retired],
   ["new", "To review", (d) => !d.retired && !d.approved],
-  ["weak", "Weak Wi-Fi", isWeak],
+  ["wifi", "Wi-Fi signal", (d) => !d.retired && signalOf(d) !== null],
   ["retired", "Retired", (d) => !!d.retired],
 ];
 function renderDevices() {
   const st = S.state, q = $("#search").value.trim();
   $("#dev-filter").innerHTML = FILTERS.map(([k, label, has]) => `<button data-f="${k}" class="${S.devFilter === k ? "on" : ""}" aria-pressed="${S.devFilter === k}">${label} <span>${st.devices.filter(has).length}</span></button>`).join("");
+  $("#group-by").hidden = S.devFilter === "wifi";
+  if (S.devFilter === "wifi") return renderWifi(q);
   const has = FILTERS.find(([k]) => k === S.devFilter)[2];
   const devs = st.devices.filter((d) => has(d) && matches(d, q));
   $("#dev-count").textContent = plural(devs.length, "device") + (q ? ` matching “${q}”` : "");
@@ -823,7 +837,7 @@ function renderDevices() {
     : [...used(by).map((v) => ({ label: v, color: "#38bdf8", has: (d) => d[by] === v })),
       { label: by === "room" ? "No room yet" : "No owner yet", color: "#94a3b8", has: (d) => !d[by] }])
     .map((s) => ({ ...s, list: devs.filter(s.has) })).filter((s) => s.list.length);
-  $("#device-groups").innerHTML = !sections.length ? `<div class="card empty">${S.devFilter === "weak" && !q ? "Every Wi-Fi device has a good signal." : "No devices match."}</div>`
+  $("#device-groups").innerHTML = !sections.length ? `<div class="card empty">No devices match.</div>`
     : wide.matches ? devTable(sections)
     : sections.map((s) => `<div class="card group">${s.label ? `<div class="group-h"><i data-c="${s.color}"></i><b>${esc(s.label)}</b><span>${s.list.length}</span></div>` : ""}
       ${s.list.sort((a, b) => (b.online - a.online) || (a.name || "").localeCompare(b.name || "")).map(devRow).join("")}</div>`).join("");
@@ -852,8 +866,102 @@ function setGroupBy(g) {
 }
 document.addEventListener("click", (e) => {
   const r = e.target.closest("[data-open]");
-  if (r && !e.target.closest("[data-act]")) openSheet(r.dataset.open);
+  if (r && !e.target.closest("[data-act], a")) openSheet(r.dataset.open);
 });
+
+// ------------------------------------------------------------------ WI-FI SIGNAL
+// Charts share one fixed scale, so two devices can be compared at a glance.
+const SIG_LO = -95, SIG_HI = -35;
+const sigY = (v, h) => h - ((Math.min(Math.max(v, SIG_LO), SIG_HI) - SIG_LO) / (SIG_HI - SIG_LO)) * h;
+// Split where readings are missing (the device or the NAS was off), so no line is drawn across the gap.
+function runsOf(points, step) {
+  const out = [];
+  points.forEach((p, i) => { if (!i || p[0] - points[i - 1][0] > step * 1.5) out.push([]); out[out.length - 1].push(p); });
+  return out;
+}
+const dbm = (v) => `${v < 0 ? "−" : ""}${Math.abs(Math.round(v))}`;
+
+function sigSpark(w) {
+  const W = 120, Ht = 26, t0 = S.wifi.now - 86400, x = (t) => Math.max(0, ((t + 1800 - t0) / 86400) * W);
+  return `<svg class="sig-spark" viewBox="0 0 ${W} ${Ht}" aria-hidden="true"><line class="lim" x1="0" x2="${W}" y1="${sigY(WEAK, Ht)}" y2="${sigY(WEAK, Ht)}"/>
+    ${runsOf(w.points, 3600).map((r) => (r.length > 1 ? `<polyline points="${r.map(([t, v]) => `${x(t).toFixed(1)},${sigY(v, Ht).toFixed(1)}`).join(" ")}"/>`
+      : `<circle cx="${x(r[0][0]).toFixed(1)}" cy="${sigY(r[0][1], Ht).toFixed(1)}" r="1.8"/>`)).join("")}</svg>`;
+}
+function verdict(w) {
+  const pct = Math.round(w.weak * 100);
+  if (w.weak >= 0.5) return ["bad", `Weak ${pct}% of the time`];
+  if (w.weak >= 0.1) return ["warn", `Weak ${pct}% of the time`];
+  return ["good", "Good"];
+}
+
+async function loadWifi() {
+  if (S.wifi && Date.now() / 1000 - S.wifi.now < 60) return;
+  S.wifi = await api("/api/wifi");
+  if (S.view === "devices" && S.devFilter === "wifi") renderDevices();
+}
+function renderWifi(q) {
+  const box = $("#device-groups");
+  loadWifi().catch(() => {});
+  if (!S.wifi) { box.innerHTML = `<div class="card empty">Loading…</div>`; return; }
+  const all = active().filter((d) => S.wifi.devices[d.mac] || signalOf(d) !== null).map((d) => ({ d, w: S.wifi.devices[d.mac] }));
+  const list = all.filter(({ d }) => matches(d, q)).sort((a, b) => (b.w?.weak || 0) - (a.w?.weak || 0) || (a.w?.avg ?? a.d.rssi) - (b.w?.avg ?? b.d.rssi));
+  // rooms, once at least two have a Wi-Fi device in them
+  const rooms = used("room").map((r) => { const l = all.filter(({ d, w }) => w && d.room === r); return { r, n: l.length, avg: l.reduce((s, { w }) => s + w.avg, 0) / l.length }; })
+    .filter((x) => x.n).sort((a, b) => a.avg - b.avg);
+  const row = ({ d, w }) => {
+    const g = groupInfo(d.group), [c, text] = w ? verdict(w) : ["", "Collecting…"];
+    const tag = `<span class="tag ${c}">${esc(text)}</span>`, now = bars(d, true) || `<span class="none">offline</span>`;
+    const ico = `<span class="ico" data-c="${g.color}">${svgIcon(iconFor(d), g.color)}</span>`;
+    const nm = `<button class="n">${esc(d.name)}</button>`;
+    return wide.matches ? `<tr data-open="${d.mac}"><td><div class="cell">${ico}<div class="main">${nm}</div></div></td><td>${esc(d.room) || '<span class="none">–</span>'}</td>
+      <td>${esc((d.conn || "").replace(/ GHz.*/, " GHz")) || "–"}</td><td>${now}</td><td>${w ? `${dbm(w.avg)} dBm` : "–"}</td><td>${w ? `${dbm(w.lo)} dBm` : "–"}</td><td>${tag}</td><td>${w ? sigSpark(w) : ""}</td></tr>`
+      : `<div class="dev" data-open="${d.mac}">${ico}<div class="main">${nm}<div class="d">${w ? `avg ${dbm(w.avg)}, low ${dbm(w.lo)}` : "no history yet"}</div>${w ? sigSpark(w) : ""}</div>
+      <div class="r"><div>${now}</div>${tag}</div></div>`;
+  };
+  $("#dev-count").textContent = "";
+  box.innerHTML = `<div class="card table-card wifi-card"><h2>Wi-Fi signal, last 24 hours</h2>
+    <div class="hint">Weakest first. Closer to zero is stronger; below −75 dBm (the dashed line) most devices struggle. Gaps mean the device or the NAS was off.</div>
+    ${rooms.length > 1 ? `<div class="rooms">${rooms.map((x) => `<span class="room ${x.avg <= WEAK ? "warn" : ""}"><b>${esc(x.r)}</b> ${dbm(x.avg)} dBm</span>`).join("")}</div>` : ""}
+    ${!list.length ? `<div class="empty">No Wi-Fi devices${q ? " match" : " yet"}.</div>` : wide.matches ? `<table class="devs"><thead><tr>${["Name", "Room", "Band", "Now", "Average", "Lowest", "Verdict", "24 hours"].map((h) => `<th scope="col">${h}</th>`).join("")}</tr></thead>
+    <tbody>${list.map(row).join("")}</tbody></table>` : list.map(row).join("")}</div>`;
+  paintVars(box);
+}
+
+// The chart in the device panel: average line, lowest-to-highest band, crosshair with the exact values.
+async function loadSignal(d, days) {
+  const el = $("#sig-box");
+  if (!el) return;
+  const j = await api(`/api/device/${d.mac}/wifi?days=${days}`);
+  if (S.sel !== d.mac || !el.isConnected) return;
+  if (!j.points.length && days === 1 && (d.conn === "wired" || !d.conn)) { el.hidden = true; return; }
+  el.hidden = false;
+  $$("[data-days]", el).forEach((b) => b.classList.toggle("on", +b.dataset.days === days));
+  const plot = $("#sig-plot"), W = Math.max(plot.clientWidth, 260), H = 130, L = 34, B = 20, w = W - L - 4, h = H - B - 6;
+  if (!j.points.length) { plot.innerHTML = `<div class="hint">No readings yet. The app checks once a minute, so the first ones appear shortly after the device joins Wi-Fi.</div>`; $("#sig-read").textContent = ""; return; }
+  const t0 = j.now - days * 86400, x = (t) => L + Math.min(Math.max((t + j.step / 2 - t0) / (days * 86400), 0), 1) * w, y = (v) => 6 + sigY(v, h);
+  const P = ([t, v]) => `${x(t).toFixed(1)},${y(v).toFixed(1)}`;
+  const label = (t) => (days === 1 ? clock(t) : new Date(t * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short" }));
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => `<text x="${(L + f * w).toFixed(1)}" y="${H - 4}" class="${f === 0 ? "a-s" : f === 1 ? "a-e" : "a-m"}">${f === 1 ? "now" : esc(label(t0 + f * days * 86400))}</text>`).join("");
+  plot.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Signal strength over time">
+    ${[-40, -60, -90].map((v) => `<line class="grid" x1="${L}" x2="${W - 4}" y1="${y(v)}" y2="${y(v)}"/><text class="a-e" x="${L - 6}" y="${y(v) + 4}">${dbm(v)}</text>`).join("")}
+    <line class="lim" x1="${L}" x2="${W - 4}" y1="${y(WEAK)}" y2="${y(WEAK)}"/><text class="a-e" x="${L - 6}" y="${y(WEAK) + 4}">${dbm(WEAK)}</text>
+    ${runsOf(j.points, j.step).map((r) => (r.length > 1 ? `<polygon class="band" points="${r.map((p) => P([p[0], p[3]])).join(" ")} ${[...r].reverse().map((p) => P([p[0], p[2]])).join(" ")}"/><polyline class="avg" points="${r.map(P).join(" ")}"/>`
+      : `<circle class="pt" cx="${x(r[0][0]).toFixed(1)}" cy="${y(r[0][1]).toFixed(1)}" r="2.5"/>`)).join("")}
+    ${ticks}<g class="cross" visibility="hidden"><line y1="6" y2="${6 + h}"/><circle r="4"/></g></svg>`;
+  const all = j.points, avg = all.reduce((s, p) => s + p[1], 0) / all.length, weak = all.filter((p) => p[1] <= WEAK).length / all.length;
+  const summary = `Average ${dbm(avg)} dBm, lowest ${dbm(Math.min(...all.map((p) => p[2])))}. ${weak ? `Weak ${Math.max(1, Math.round(weak * 100))}% of the time.` : "Never weak."}`;
+  $("#sig-read").textContent = summary;
+  const cross = $(".cross", plot);
+  plot.onpointermove = (e) => {
+    const box = plot.getBoundingClientRect(), px = ((e.clientX - box.left) / box.width) * W;
+    const p = all.reduce((a, b) => (Math.abs(x(b[0]) - px) < Math.abs(x(a[0]) - px) ? b : a));
+    cross.setAttribute("visibility", "visible");
+    cross.setAttribute("transform", `translate(${x(p[0]).toFixed(1)} 0)`);
+    $("circle", cross).setAttribute("cy", y(p[1]).toFixed(1));
+    $("#sig-read").textContent = `${days === 1 ? "" : label(p[0]) + " "}${clock(p[0])}: ${dbm(p[1])} dBm (from ${dbm(p[2])} to ${dbm(p[3])})`;
+  };
+  plot.onpointerleave = () => { cross.setAttribute("visibility", "hidden"); $("#sig-read").textContent = summary; };
+}
 
 // ------------------------------------------------------------------ REVIEW
 // What is typed but not saved yet lives in S.drafts, so the 15-second refresh never loses it.
@@ -1045,7 +1153,7 @@ $("#ev-device").addEventListener("change", (e) => setActivityFilter({ mac: e.tar
 
 // ------------------------------------------------------------------ ROUTER
 function renderRouter() {
-  const st = S.state, r = st.router, sc = st.scan, se = st.settings;
+  const st = S.state, r = st.router, se = st.settings;
   $("#router-card").innerHTML = `<div class="row between"><h2>Router</h2>
     ${r.paused ? '<button class="btn small" data-act="resume">Resume</button>' : '<button class="btn small" data-act="pause">Pause 15 min</button>'}</div>
     <div class="hint">Pause frees the router's single admin session so you can log in to its web page.</div>
@@ -1058,23 +1166,57 @@ function renderRouter() {
       <dt>Certificate</dt><dd class="mono">${esc(r.cert || "plain HTTP")}<br><span class="hint">${r.cert ? (r.cert_fixed ? "Pinned in .env (ROUTER_CERT_SHA256)" : "Pinned on first connection") : ""}</span></dd>
       <dt>Per-device traffic</dt><dd>${esc({ on: "On (Traffic Analyzer)", unavailable: "Not available. Turn on Traffic Analyzer", off: "Off", auto: "Checking…" }[S.live?.device_traffic || se.device_traffic] || "–")}</dd>
     </dl>`;
-  $("#scan-card").innerHTML = `<div class="row between"><h2>Network scan</h2>
-    <button class="btn small" data-act="scan" ${!sc.enabled || sc.running ? "disabled" : ""}>${sc.running ? "Scanning…" : "Scan now"}</button></div>
-    <dl class="kv">
-      <dt>Status</dt><dd>${sc.enabled ? '<span class="tag good">on</span>' : '<span class="tag warn">off</span>'} ${esc(sc.error || "")}</dd>
-      <dt>Subnet</dt><dd>${esc(sc.subnet || "–")}</dd>
-      <dt>Last scan</dt><dd>${esc(ago(sc.last))}${sc.last ? ` · ${sc.found} answered` : ""}</dd>
-      <dt>Every</dt><dd>${se.scan_seconds}s (router list every ${se.clients_seconds}s)</dd>
-      <dt>Offline after</dt><dd>${Math.round(se.offline_after / 60)} min unseen</dd>
-    </dl>`;
-  const yn = (v) => (v ? "on" : "off");
-  $("#settings-card").innerHTML = `<h2>Discovery & alerts</h2><dl class="kv">
-      <dt>Bonjour / mDNS</dt><dd>${yn(se.mdns)}</dd><dt>UPnP / SSDP</dt><dd>${yn(se.ssdp)}</dd>
-      <dt>NetBIOS names</dt><dd>${yn(se.netbios)}</dd><dt>Port check</dt><dd>${se.port_probe ? "on (new devices)" : "off (manual only)"}</dd>
-      <dt>New-device alerts</dt><dd>${se.alerts ? "webhook set" : "in the app only (set ALERT_WEBHOOK_URL)"}</dd>
-    </dl><div class="hint">Change these in .env on the NAS and restart the container.</div>
-    <div class="row exports"><a class="link" href="/api/export.csv">Export CSV</a><a class="link" href="/api/export.json">Export JSON</a></div>`;
+  renderSettings();
 }
+
+const EVERY = { scan_seconds: [60, 120, 300, 600, 1800], clients_seconds: [30, 60, 120, 300], offline_after: [180, 300, 600, 900, 1800, 3600] };
+const dur = (s) => (s % 60 ? `${s} seconds` : plural(s / 60, "minute"));
+function renderSettings() {
+  // leave the cards alone while someone is using them
+  const st = S.state, sc = st.scan, se = st.settings, a = document.activeElement;
+  const busy = (id) => $(id).contains(a) && a.matches("input[type=text], input[type=url], select") || (id === "#alerts-card" && $("#hook")?.value);
+  const sw = (k, label, hint = "") => `<label class="set"><span class="main"><b>${label}</b>${hint ? `<span class="hint">${hint}</span>` : ""}</span><input type="checkbox" class="switch" data-set="${k}" ${se[k] ? "checked" : ""}></label>`;
+  const every = (k, label, hint = "") => `<label class="set"><span class="main"><b>${label}</b>${hint ? `<span class="hint">${hint}</span>` : ""}</span><select data-set="${k}">${
+    [...new Set([...EVERY[k], se[k]])].sort((x, y) => x - y).map((v) => `<option value="${v}" ${v === se[k] ? "selected" : ""}>${dur(v)}</option>`).join("")}</select></label>`;
+  if (!busy("#alerts-card")) {
+    const watched = active().filter((d) => d.watch), rest = active().filter((d) => !d.watch && !d.is_self).sort((x, y) => x.name.localeCompare(y.name)), al = se.alert_state || {};
+    $("#alerts-card").innerHTML = `<h2>Alerts</h2>
+      <div class="hint">Alerts always show on Home and in Activity. Add an address to get them on your phone too: a topic from the free ntfy app, or a Slack, Discord or Home Assistant webhook.</div>
+      ${se.alerts ? `<div class="set"><span class="main"><b>Sending to ${esc(se.alerts)}</b><span class="hint">${al.error ? `<span class="tag bad">problem</span> ${esc(al.error)}` : al.last ? `Last one sent ${esc(ago(al.last))}` : "Nothing sent since the app started"}</span></span>
+        <button class="btn small" data-act="alert-test">Send a test</button><button class="btn small danger" data-act="alert-remove">Remove</button></div>` : ""}
+      <div class="row hook"><input type="text" id="hook" inputmode="url" placeholder="${se.alerts ? "Replace with another address…" : "https://ntfy.sh/your-secret-topic"}" aria-label="Alert address" autocomplete="off" maxlength="500">
+        <button class="btn small primary" data-act="alert-save">Save</button></div>
+      ${sw("alert_new", "New devices", "Something joins for the first time, or a retired device returns")}
+      ${sw("alert_watch", "Chosen devices going offline", `Sent about ${dur(se.offline_after)} after a device drops, and again when it's back`)}
+      <h3>Devices you're watching</h3>
+      ${watched.map((d) => `<div class="set"><span class="ico" data-c="${groupInfo(d.group).color}">${svgIcon(iconFor(d), groupInfo(d.group).color)}</span><span class="main click" data-open="${d.mac}"><b>${esc(d.name)}</b><span class="hint">${d.online ? "online" : `offline, last seen ${esc(ago(d.last_seen))}`}</span></span>
+        <button class="btn small" data-act="unwatch" data-mac="${d.mac}">Stop</button></div>`).join("") || `<div class="hint">None yet. Choose things that should always be on: a camera, a powerline adapter, a smart hub. Phones come and go, so leave those out.</div>`}
+      <select id="watch-add" aria-label="Watch another device"><option value="">Watch another device…</option>${rest.map((d) => `<option value="${d.mac}">${esc(d.name)}${d.ip ? ` (${esc(d.ip)})` : ""}</option>`).join("")}</select>`;
+    paintVars($("#alerts-card"));
+  }
+  if (!busy("#scan-card")) $("#scan-card").innerHTML = `<div class="row between"><h2>Finding devices</h2>
+    <button class="btn small" data-act="scan" ${!sc.enabled || sc.running ? "disabled" : ""}>${sc.running ? "Scanning…" : "Scan now"}</button></div>
+    <div class="hint">${sc.enabled ? `Scanning ${esc(sc.subnet || "")}. Last scan ${esc(ago(sc.last))}${sc.last ? `, ${sc.found} answered` : ""}.` : `The network scan is off. ${esc(sc.error || "")}`}</div>
+    ${every("scan_seconds", "Scan the network every")}
+    ${every("clients_seconds", "Read the router's list every", "Wi-Fi signal history is recorded at the same time")}
+    ${every("offline_after", "Call a device offline after")}
+    ${sw("mdns", "Bonjour names", "Apple devices, Chromecasts, printers")}
+    ${sw("ssdp", "UPnP names", "TVs, NAS, consoles")}
+    ${sw("netbios", "Windows names")}
+    ${sw("port_probe", "Check common ports on new devices", "Recognises more devices and finds their web pages. Some security software notices it")}
+    <div class="actions">${se.changed.length ? '<button class="btn small" data-act="settings-reset">Back to the .env settings</button>' : ""}
+      <a class="link" href="/api/export.csv">Export CSV</a><a class="link" href="/api/export.json">Export JSON</a></div>`;
+}
+$("#view-router").addEventListener("change", async (e) => {
+  const el = e.target;
+  try {
+    if (el.id === "watch-add" && el.value) { const mac = el.value; el.blur(); await api(`/api/device/${mac}`, { watch: true }); }
+    else if (el.dataset.set) { el.blur(); await api("/api/settings", { [el.dataset.set]: el.type === "checkbox" ? el.checked : +el.value }); }
+    else return;
+  } catch (err) { alert(err.message); }
+  loadState(true);
+});
+$("#view-router").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.id === "hook") $("[data-act=alert-save]").click(); });
 
 // ------------------------------------------------------------------ DEVICE SHEET
 async function openSheet(mac) {
@@ -1126,7 +1268,11 @@ function renderSheet(d) {
   const kv = (k, v) => (v ? `<dt>${esc(k)}</dt><dd>${v}</dd>` : "");
   const names = [["Router", sig.router?.name], ["DNS", sig.ptr], ["Bonjour", md.hostname], ["NetBIOS", sig.netbios], ["UPnP", sd.friendlyName]]
     .filter(([, v]) => v).map(([k, v]) => `${esc(v)} <span class="tag">${k}</span>`).join("<br>");
+  const findPage = !d.page && d.online && d.ip && !sig.ports;
   $("#sh-body").innerHTML = `
+    <div class="actions top-actions">${d.page ? `<a class="btn small" href="${esc(d.page)}" target="_blank" rel="noopener noreferrer">${svgIcon("open")}Open web page</a>` : ""}
+      ${findPage ? `<button class="btn small" id="f-page">${svgIcon("open")}Find its web page</button>` : ""}
+      ${!d.online && d.can_wake ? `<button class="btn small" id="f-wake">${svgIcon("power")}Wake it up</button>` : ""}<span class="hint" id="f-top" role="status"></span></div>
     <div class="form-row"><label for="f-label">Name</label><input type="text" id="f-label" value="${esc(d.label || "")}" placeholder="${esc(d.name)}" maxlength="80"></div>
     <div class="two">
       <div class="form-row"><label for="f-owner">Owner</label><input type="text" id="f-owner" list="owners" value="${esc(d.owner || "")}" placeholder="Whose is it?" maxlength="40" autocomplete="off"></div>
@@ -1138,6 +1284,7 @@ function renderSheet(d) {
       ${d.indirect ? '<div class="hint">The router says “wired”, but this kind of device only has Wi-Fi. It is probably on an extender or powerline adapter: choose which one.</div>' : ""}</div>`}
     <div class="form-row"><label for="f-notes">Notes</label><textarea id="f-notes" placeholder="Anything worth remembering…">${esc(d.notes || "")}</textarea></div>
     <div class="form-row"><label class="toggle"><input type="checkbox" id="f-approved" ${d.approved ? "checked" : ""}> Approved (I know this device)</label></div>
+    ${d.is_self ? "" : `<div class="form-row"><label class="toggle"><input type="checkbox" id="f-watch" ${d.watch ? "checked" : ""}> Alert me if it goes offline</label></div>`}
     <div class="actions"><button class="btn primary" id="f-save">Save</button><span class="hint" id="f-msg"></span></div>
 
     <h3>Now</h3><dl class="kv">
@@ -1147,11 +1294,16 @@ function renderSheet(d) {
       ${kv("Signal", signalOf(d) !== null ? `${bars(d, true)}${isWeak(d) ? ` <span class="tag ${d.rssi <= VERY_WEAK ? "bad" : "warn"}">${d.rssi <= VERY_WEAK ? "very weak" : "weak"}</span>` : ""}` : "")}
     </dl>
 
+    <div id="sig-box" hidden><div class="row between"><h3>Wi-Fi signal</h3><div class="seg small">${[[1, "24 h"], [7, "7 days"], [30, "30 days"]].map(([n, t]) => `<button data-days="${n}">${t}</button>`).join("")}</div></div>
+      <div id="sig-plot"></div><div class="hint" id="sig-read"></div></div>
+
     <h3>Recent history</h3>
     ${(d.events || []).slice(0, 6).map((e) => `<div class="ev"><time>${esc(when(e.ts))}</time><span class="k ${esc(e.kind)}"></span><span class="t">${esc(e.text)}</span></div>`).join("") || '<div class="hint">–</div>'}
     ${(d.events || []).length > 6 ? `<div class="actions"><button class="btn small" data-go="activity" data-device="${d.mac}">All its activity</button></div>` : ""}
 
-    <details class="fold"><summary>Technical details</summary><dl class="kv">
+    <details class="fold"><summary>Technical details</summary>
+      <div class="form-row"><label for="f-url">Web page address</label><input type="text" id="f-url" inputmode="url" value="${esc(d.url || "")}" placeholder="${esc(d.page || "http://…")}" maxlength="300" autocomplete="off">
+      <div class="hint">Only needed if “Open web page” is missing or goes to the wrong place. Save with the button above.</div></div><dl class="kv">
       ${kv("MAC", `<span class="mono">${esc(macNow(d))}</span>${d.random_mac ? ' <span class="tag">private / random</span>' : ""}`)}
       ${kv("Vendor", esc(d.vendor || (d.random_mac ? "Hidden by a private MAC" : "Unknown")))}
       ${kv("Model", esc(d.model || ""))}
@@ -1199,13 +1351,32 @@ function renderSheet(d) {
       const nd = await api(`/api/device/${d.mac}`, {
         owner: $("#f-owner").value, room: $("#f-room").value, ...($("#f-via") ? { via: $("#f-via").value } : {}),
         label: $("#f-label").value, group: g === "auto" ? null : g,
-        notes: $("#f-notes").value, approved: $("#f-approved").checked,
+        notes: $("#f-notes").value, approved: $("#f-approved").checked, url: $("#f-url").value,
+        ...($("#f-watch") && $("#f-watch").checked !== !!d.watch ? { watch: $("#f-watch").checked } : {}),
       });
       $("#f-msg").textContent = "Saved";
       await loadState(true);
       renderSheet(nd);
       refreshSheetHeader();
     } catch (e) { $("#f-msg").textContent = e.message; }
+  };
+  loadSignal(d, 1).catch(() => {});
+  $$("#sig-box [data-days]").forEach((b) => (b.onclick = () => loadSignal(d, +b.dataset.days).catch(() => {})));
+  if ($("#f-page")) $("#f-page").onclick = async (e) => {
+    e.currentTarget.disabled = true;
+    $("#f-top").textContent = "Looking…";
+    try {
+      await api(`/api/device/${d.mac}/probe`, {});
+      const nd = await api(`/api/device/${d.mac}`);
+      if (S.sel !== d.mac) return;
+      renderSheet(nd);
+      if (!nd.page) $("#f-top").textContent = "No web page found on the usual ports.";
+    } catch (err) { if ($("#f-top")) $("#f-top").textContent = err.message; }
+  };
+  if ($("#f-wake")) $("#f-wake").onclick = async (e) => {
+    e.currentTarget.disabled = true;
+    try { await api(`/api/device/${d.mac}/wake`, {}); $("#f-top").textContent = "Signal sent. If the device allows Wake-on-LAN, it shows as online in a minute or two."; }
+    catch (err) { $("#f-top").textContent = err.message; }
   };
   $("#f-probe").onclick = async (e) => {
     e.target.disabled = true; e.target.textContent = "Checking…";

@@ -24,8 +24,17 @@ CREATE TABLE IF NOT EXISTS events (
   ts REAL NOT NULL, kind TEXT NOT NULL, mac TEXT, text TEXT
 );
 CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
+CREATE TABLE IF NOT EXISTS wifi (      -- signal strength (dBm), one row per device and quarter of an hour
+  mac TEXT NOT NULL, t INTEGER NOT NULL, n INTEGER NOT NULL, total INTEGER NOT NULL,
+  lo INTEGER NOT NULL, hi INTEGER NOT NULL, band TEXT,
+  PRIMARY KEY (mac, t)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 """
+
+
+WIFI_STEP = 900
+WIFI_DAYS = 30
 
 
 def _marks(values: list[str]) -> str:
@@ -62,6 +71,7 @@ class Store:
             self.db.execute("DELETE FROM devices WHERE mac=?", (mac,))
             if not keep_history:
                 self.db.execute("DELETE FROM ips WHERE mac=?", (mac,))
+                self.db.execute("DELETE FROM wifi WHERE mac=?", (mac,))
 
     # IP history
     def seen_ip(self, mac: str, ip: str, ts: float) -> None:
@@ -74,6 +84,24 @@ class Store:
         return [dict(r) for r in self.db.execute(
             "SELECT ip, MIN(first_seen) AS first_seen, MAX(last_seen) AS last_seen FROM ips "
             f"WHERE mac IN ({_marks(macs)}) GROUP BY ip ORDER BY 3 DESC LIMIT 20", macs)]
+
+    # Wi-Fi signal history
+    def add_signals(self, rows: list[tuple[str, int, str | None]], ts: float) -> None:
+        """rows: (mac, dBm, band)"""
+        t = int(ts) // WIFI_STEP * WIFI_STEP
+        with self.lock, self.db:
+            self.db.executemany(
+                "INSERT INTO wifi VALUES (?,?,1,?,?,?,?) ON CONFLICT(mac, t) DO UPDATE SET n=n+1, "
+                "total=total+excluded.total, lo=min(lo, excluded.lo), hi=max(hi, excluded.hi), band=excluded.band",
+                [(mac, t, v, v, v, band) for mac, v, band in rows])
+
+    def signals(self, since: float, step: int, macs: list[str] | None = None) -> list[dict]:
+        """Average, lowest and highest per device and `step` seconds, oldest first."""
+        step = max(step, WIFI_STEP)
+        who = f" AND mac IN ({_marks(macs)})" if macs else ""
+        return [dict(r) for r in self.db.execute(
+            "SELECT mac, t / ? * ? AS t, SUM(n) AS n, SUM(total) AS total, MIN(lo) AS lo, MAX(hi) AS hi, MAX(band) AS band "
+            f"FROM wifi WHERE t >= ?{who} GROUP BY mac, t / ? ORDER BY 2", (step, step, int(since), *(macs or []), step))]
 
     # events
     def add_event(self, kind: str, mac: str | None, text: str, ts: float | None = None) -> dict:
@@ -129,3 +157,4 @@ class Store:
         with self.lock, self.db:
             self.db.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
             self.db.execute("DELETE FROM ips WHERE last_seen < ?", (cutoff,))
+            self.db.execute("DELETE FROM wifi WHERE t < ?", (int(time.time() - WIFI_DAYS * 86400),))

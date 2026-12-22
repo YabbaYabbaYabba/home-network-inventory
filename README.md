@@ -7,18 +7,22 @@ A small Docker app for the NAS that keeps an inventory of everything on the home
 - **Sorts them into groups**: network gear, NAS & servers, computers, phones & tablets, TV & media, smart home & IoT, cameras, printers. Each device shows *why* it was put in its group, and any group you set by hand always wins.
 - **Knows whose it is and where it is.** Give a device a name, owner and room straight from the Review list, with suggested names, and group the list by type, room or owner.
 - **One entry per real device.** Merge a phone that came back with a new private MAC, or a laptop's Wi-Fi and wired cards. Both histories are kept, and you can split them again.
-- **Sortable device list.** Sort by any column, filter to weak Wi-Fi or devices to review, and see each signal at a glance. On a phone it becomes a compact list, with the tabs in a bar at the bottom.
+- **Sortable device list.** Sort by any column, filter to devices to review, and see each signal at a glance. On a phone it becomes a compact list, with the tabs in a bar at the bottom.
 - **Activity by day.** Search it or follow one device. A device that keeps coming and going takes one line, and time when the NAS was off is marked "Not monitored" instead of looking like every device left.
 - **Live network map.** The router is in the centre, the Internet, wired LAN, each Wi-Fi band and any AiMesh nodes branch off it, and every device hangs off the link it uses. Live throughput animates on the links, each kind of link (wired, 2.4, 5 and 6 GHz, AiMesh) has its own colour, and pointing at a device traces its path to the router. Toggles show or hide names, IP addresses, traffic and offline devices, and small graphs show the last two minutes of traffic.
-- **Security features.** A review queue for devices you haven't approved, alerts for new devices, IP address history, a flag for private (random) MAC addresses, and a hint when a phone has probably come back with a new random MAC. The inventory exports to CSV and JSON.
+- **Security features.** A review queue for devices you haven't approved, alerts for new devices and for chosen devices that go offline, IP address history, a flag for private (random) MAC addresses, and a hint when a phone has probably come back with a new random MAC. The inventory exports to CSV and JSON.
 
 | Home | Devices |
 | --- | --- |
 | <img src="docs/home.png" width="420"> | <img src="docs/devices.png" width="420"> |
 
-| Map | Phone |
+| Wi-Fi signal | Map |
 | --- | --- |
-| <img src="docs/map.png" width="420"> | <img src="docs/phone.png" width="200"> |
+| <img src="docs/wifi.png" width="420"> | <img src="docs/map.png" width="420"> |
+
+| Phone |
+| --- |
+| <img src="docs/phone.png" width="200"> |
 
 *(Screenshots use demo data from the fake router in `tests/`.)*
 
@@ -117,6 +121,15 @@ ARP, Bonjour and UPnP only work on the same network segment as the devices. In D
 
 Port 8089 is used directly on the NAS, so pick another with `PORT=` if 8089 is taken.
 
+## Alerts, Wi-Fi history, Open and Wake
+
+- **Alerts.** In **Settings**, add an ntfy topic or a Slack, Discord or Home Assistant webhook, then tap **Send a test**. Tick **Alert me if it goes offline** on things that should always be on. You get one message when a watched device drops and one when it returns. If the app hears nothing from any device, it assumes its own connection is the problem and stays quiet. Nothing is sent while the NAS itself is off.
+- **Wi-Fi signal.** The app records each device's signal whenever it reads the router's list, and keeps 30 days. **Devices → Wi-Fi signal** lists the weakest first; a device's panel shows 24 hours, 7 days or 30 days.
+- **Open web page** goes to a device's own page. If it isn't known, **Find its web page** checks the usual ports, or you can type the address under *Technical details*.
+- **Wake it up** sends a Wake-on-LAN packet to an offline device. The device must have Wake-on-LAN turned on, and it usually needs a cable.
+
+Scan and alert settings changed in the page are kept in the database and win over `.env`. **Back to the .env settings** undoes them. Anyone who can open the page can change them, so set `APP_PASSWORD` if you share your network.
+
 ## Settings (`.env`)
 
 | Setting | Default | Meaning |
@@ -125,7 +138,7 @@ Port 8089 is used directly on the NAS, so pick another with `PORT=` if 8089 is t
 | `ROUTER_USER` / `ROUTER_PASSWORD` | `admin` / – | Router admin login |
 | `ROUTER_CERT_SHA256` | – | Pin the router certificate (otherwise pinned on first use) |
 | `APP_PASSWORD` | – | If set, the page asks for this password (HTTP basic auth, any username) |
-| `ALERT_WEBHOOK_URL` | – | New-device alerts. Works with ntfy (`https://ntfy.sh/your-topic`), Slack, Discord and Home Assistant webhooks |
+| `ALERT_WEBHOOK_URL` | – | Where alerts are sent; can also be set in the page. Works with ntfy (`https://ntfy.sh/your-topic`), Slack, Discord and Home Assistant webhooks |
 | `PORT` | `8089` | Web page port on the NAS |
 | `TZ` | `UTC` | Time zone for times in the app, e.g. `Europe/London` |
 | `SCAN` / `SCAN_SECONDS` | `1` / `120` | Network scan on/off and interval |

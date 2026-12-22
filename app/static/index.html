@@ -33,7 +33,7 @@
     <button data-view="devices" role="tab"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h12v9H3zM2 17h10M17 9h4v11h-6v-7"/></svg><span>Devices</span></button>
     <button data-view="review" role="tab"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM8 12.5l3 3 5-6"/></svg><span>Review</span> <b class="badge" id="review-badge" hidden></b></button>
     <button data-view="activity" role="tab"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM12 6v6l4 2"/></svg><span>Activity</span></button>
-    <button data-view="router" role="tab"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 15a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM7 16.5h.01M8 13 6 6M16 13l2-7"/></svg><span>Router</span></button>
+    <button data-view="router" role="tab"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9M15 9.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM9 19.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z"/></svg><span>Settings</span></button>
   </nav>
 
   <!-- HOME -->
@@ -84,7 +84,7 @@
         <input type="search" id="search" placeholder="Search name, IP, MAC, vendor…" autocomplete="off">
         <div class="seg small scroll" id="dev-filter"></div>
       </div>
-      <div class="row between group-by">
+      <div class="row between group-by" id="group-by">
         <div class="hint" id="dev-count"></div>
         <div class="row"><span class="hint">Group by</span>
           <div class="seg small" id="dev-group">
@@ -146,11 +146,11 @@
     </div>
   </section>
 
-  <!-- ROUTER -->
+  <!-- SETTINGS -->
   <section class="view" id="view-router" hidden>
-    <div class="card" id="router-card"></div>
+    <div class="card" id="alerts-card"></div>
     <div class="card" id="scan-card"></div>
-    <div class="card" id="settings-card"></div>
+    <div class="card" id="router-card"></div>
   </section>
 
   <footer id="footer"></footer>

@@ -216,6 +216,8 @@ def test_inventory_end_to_end():
             mesh = inv.devices[fake.MESH_MAC]
             assert mesh["mesh_node"] and inv.group_of(mesh) == "network"
             assert inv.devices["6E:4B:7C:21:90:AA"]["mesh_parent"] == fake.MESH_MAC
+            sig = {r["mac"] for r in inv.store.signals(0, 900)}
+            assert fake.P + "62" in sig and fake.P + "10" not in sig and "AE:21:0F:88:12:35" not in sig  # wired, offline
             await inv.sample_traffic()
             await asyncio.sleep(1.1)
             await inv.sample_traffic()
@@ -377,6 +379,156 @@ def test_retire_and_come_back():
         assert start().devices[C]["retired"]
         see(inv, C, "192.168.50.4", now + 5)
         assert not inv.devices[C]["retired"] and len(kinds(inv, "back")) == 1
+
+
+def test_watched_device():
+    with inventory() as start:
+        inv = start()
+        now = time.time()
+        inv.cfg["offline_after"] = 600
+        for m, ip, n in ((A, "192.168.50.2", "NAS"), (B, "192.168.50.3", "Phone"), (C, "192.168.50.4", "TV")):
+            see(inv, m, ip, now, n)
+        inv._settle_until = 0
+        inv.update_device(A, {"watch": True})
+        see(inv, C, "192.168.50.4", now + 700)
+        inv.check_offline(now + 700)
+        assert kinds(inv, "down") == ["NAS is offline (last seen 11 min ago)"]      # said once, and only for the NAS
+        assert kinds(inv, "offline") == ["Phone went offline"]
+        inv.check_offline(now + 730)
+        assert len(kinds(inv, "down")) == 1 and start().devices[A]["down"]          # nor again after a restart
+        see(inv, A, "192.168.50.2", now + 1300)
+        assert kinds(inv, "up") == ["NAS is back online after 21 min"] and not inv.devices[A].get("down")
+        inv.check_offline(now + 9000)                                               # nothing heard at all: our own fault
+        assert not inv.devices[A]["online"] and len(kinds(inv, "down")) == 1
+        see(inv, C, "192.168.50.4", now + 9100)
+        inv.check_offline(now + 9100)                                               # others are there, so it really is off
+        assert len(kinds(inv, "down")) == 2
+        inv.update_device(B, {"watch": True})                                       # already off when chosen
+        inv.check_offline(now + 9110)
+        assert len(kinds(inv, "down")) == 2
+
+
+def test_watched_device_gone_during_a_restart():
+    with inventory() as start:
+        inv = start()
+        now = time.time()
+        inv.cfg["offline_after"] = 600
+        see(inv, A, "192.168.50.2", now - 9000, "NAS")
+        see(inv, C, "192.168.50.4", now - 9000, "TV")
+        inv.update_device(A, {"watch": True})
+        inv = start()
+        inv.cfg["offline_after"] = 600
+        see(inv, C, "192.168.50.4", now)
+        inv.check_offline(now)
+        assert kinds(inv, "down") == []                  # still finding out who is there
+        inv.finish_settling()
+        inv.check_offline(now)
+        assert len(kinds(inv, "down")) == 1
+
+
+def test_settings():
+    from app.settings import clean, web_url
+    with inventory() as start:
+        inv = start()
+        inv.change_settings({"scan_seconds": 300, "alert_webhook": "https://ntfy.sh/demo", "mdns": False})
+        again = start()
+        assert again.cfg["scan_seconds"] == 300 and again.cfg["alert_webhook"].endswith("/demo") and not again.cfg["mdns"]
+        again.reset_settings()
+        assert start().cfg["alert_webhook"] == "" and start().saved == {}
+    for bad in ({"scan_seconds": 5}, {"scan_seconds": "300"}, {"scan_seconds": True}, {"mdns": 1}, {"router_password": "x"},
+                {"alert_webhook": "javascript:alert(1)"}, {"alert_webhook": "ftp://x"}):
+        refused(clean, bad)
+    for bad in ("javascript:alert(1)", "http://", "http://a b", "http://user:pw@host/", "http://x:99999/", 'http://x/"'):
+        refused(web_url, bad)
+    assert web_url(" http://192.168.50.250:9999/ ") == "http://192.168.50.250:9999/"
+
+
+def test_alert_webhook():
+    async def body():
+        got = []
+
+        async def hook(request):
+            got.append(await request.json())
+            return web.Response(status=204 if request.path == "/ok" else 302, headers={"Location": "/ok"})
+        app = web.Application()
+        app.router.add_post("/{x}", hook)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        with inventory() as start:
+            inv = start()
+            inv.baseline = True
+            inv.change_settings({"alert_webhook": f"http://127.0.0.1:{port}/ok"})
+            see(inv, A, "192.168.50.2", time.time(), "NAS")
+            inv._event("down", A, "NAS is offline", alert=True)
+            inv._event("offline", A, "not an alert")
+            await asyncio.sleep(0.4)
+            assert sorted(g["event"] for g in got) == ["down", "new"] and inv.alert_state["error"] is None
+            inv.change_settings({"alert_watch": False})
+            inv._event("down", A, "NAS is offline", alert=True)
+            await asyncio.sleep(0.2)
+            assert len(got) == 2
+            inv.change_settings({"alert_webhook": f"http://127.0.0.1:{port}/secret-topic"})
+            err = await inv._webhook("test", None, "x")
+            assert "302" in err and "secret-topic" not in err
+            await inv.close()
+        await runner.cleanup()
+    asyncio.run(body())
+
+
+def test_wake():
+    import ipaddress
+    from unittest import mock
+    from app import discovery
+    assert discovery.magic_packet(C) == b"\xff" * 6 + bytes.fromhex("001122000003") * 16
+    with inventory() as start:
+        inv = start()
+        now = time.time()
+        see(inv, A, "192.168.50.2", now, "Phone")
+        see(inv, C, "192.168.50.4", now, "PC")
+        inv.local_ip, inv.subnet = "192.168.50.250", ipaddress.ip_network("192.168.50.0/24")
+        refused(inv.wake, C)                             # online already
+        inv.devices[A]["online"] = inv.devices[C]["online"] = False
+        with mock.patch.object(discovery, "wake") as w:
+            refused(inv.wake, A)                         # private MAC
+            inv.wake(C)
+        w.assert_called_once_with([C], "192.168.50.255", "192.168.50.250")
+        inv.local_ip = "172.17.0.2"
+        refused(inv.wake, C)
+
+
+def test_web_page():
+    with inventory() as start:
+        inv = start()
+        d = see(inv, C, "192.168.50.4", time.time(), "Printer")
+        assert inv.web_page(d) is None
+        d["signals"]["ports"] = [443, 8080]
+        assert inv.web_page(d) == "https://192.168.50.4"
+        d["signals"]["ports"] = [5000]
+        assert inv.web_page(d) == "http://192.168.50.4:5000"
+        inv.update_device(C, {"url": "http://192.168.50.4:9999/"})
+        assert inv.web_page(d) == "http://192.168.50.4:9999/"
+        refused(inv.update_device, C, {"url": "javascript:alert(1)"})
+
+
+def test_wifi_history():
+    with inventory() as start:
+        s = start().store
+        t = int(time.time()) // 3600 * 3600
+        s.add_signals([(A, -60, "5 GHz")], t)
+        s.add_signals([(A, -80, "5 GHz"), (B, -50, "6 GHz")], t + 60)
+        s.add_signals([(A, -90, "2.4 GHz")], t + 900)
+        quarter = s.signals(t, 900, [A])
+        assert [(r["n"], r["total"], r["lo"], r["hi"]) for r in quarter] == [(2, -140, -80, -60), (1, -90, -90, -90)]
+        (hour,) = s.signals(t, 3600, [A])
+        assert hour["n"] == 3 and hour["lo"] == -90 and len(s.signals(t, 3600)) == 2
+        s.add_signals([(A, -40, None)], t - 40 * 86400)
+        s.prune(365)
+        assert len(s.signals(0, 900, [A])) == 2
+        s.delete_device(A)
+        assert s.signals(0, 900, [A]) == []
 
 
 def test_connected_through():

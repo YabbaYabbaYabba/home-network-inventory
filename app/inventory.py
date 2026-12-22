@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import logging
 import time
 from urllib.parse import urlsplit
@@ -13,6 +14,7 @@ import aiohttp
 from . import discovery, naming
 from .asus import AsusRouter, AuthError, CertChanged, LockedOut, RouterError, band_name, fmt_fp
 from .classify import GROUP_IDS, classify, model_text, wifi_only
+from .settings import clean, web_url
 from .store import Store
 
 log = logging.getLogger("inventory")
@@ -23,8 +25,11 @@ except ImportError:  # pragma: no cover
     EUI = None
 
 
-IMPORTANT = ["new", "ip", "cert", "approved", "forgot", "baseline", "back", "retired", "merged", "gap"]
+IMPORTANT = ["new", "ip", "cert", "approved", "forgot", "baseline", "back", "retired", "merged", "gap",
+             "down", "up"]
 SETTLE_SECONDS = 300      # after a start, collect who is there before logging anyone as online
+ALERT_TITLES = {"back": "device is back", "down": "device offline", "up": "device back online", "test": "test alert"}
+WEB_PORTS = {80: "http", 443: "https", 8080: "http", 8443: "https", 5000: "http", 5001: "https"}
 GAP_SECONDS = 600         # off for longer than this is shown as time that was not monitored
 SAME_VISIT_SECONDS = 180  # a merged device keeps its current address until that one goes quiet this long
 
@@ -78,7 +83,11 @@ def display_name(d: dict) -> str:
 
 class Inventory:
     def __init__(self, store: Store, cfg: dict):
-        self.store, self.cfg = store, cfg
+        self.store = store
+        self.env = cfg  # from .env; what is changed in the page is kept in the database and wins
+        self.saved: dict = json.loads(store.get_meta("settings") or "{}")
+        self.cfg = {**cfg, **self.saved}
+        self.alert_state = {"last": None, "error": None}
         self.devices: dict[str, dict] = store.load_devices()
         self.alias: dict[str, str] = {}  # MAC of a merged device -> MAC of the device it is part of
         for d in self.devices.values():
@@ -195,7 +204,10 @@ class Inventory:
             d.setdefault("seen", {})[source] = ts
             if not d.get("online"):
                 d["online"] = True
-                if d.get("retired"):
+                down = d.pop("down", None)
+                if down:
+                    self._event("up", d["mac"], f"{display_name(d)} is back online after {span(ts - down)}", alert=True)
+                elif d.get("retired"):
                     d["retired"] = False
                     self._event("back", d["mac"], f"{display_name(d)} is back on the network (it was retired)", alert=True)
                 elif d.get("first_seen") != ts:
@@ -262,6 +274,13 @@ class Inventory:
             if want != bool(d.get("retired")):
                 d["retired"] = want
                 self._event("retired", mac, f"{display_name(d)} " + ("retired" if want else "is no longer retired"))
+        if "watch" in changes:
+            d["watch"] = bool(changes["watch"])
+            d.pop("down", None)
+            if d["watch"] and not d.get("online"):
+                d["down"] = d.get("last_seen") or time.time()  # already off: nothing to report until it's back
+        if "url" in changes:
+            d["url"] = web_url(changes["url"]) or None
         if "label" in changes:
             d["label"] = (str(changes["label"] or "").strip()[:80]) or None
         if "group" in changes:
@@ -318,7 +337,10 @@ class Inventory:
             d["active_mac"] = s.get("active_mac") or src
             for k in ("ip", "conn", "mesh_parent", "online", "random_mac"):
                 d[k] = s.get(k)
-        for k in ("label", "owner", "room", "notes", "group_manual", "vendor"):
+        d["watch"] = bool(d.get("watch") or s.get("watch"))
+        if d.get("online") or not d["watch"]:
+            d.pop("down", None)
+        for k in ("label", "owner", "room", "notes", "group_manual", "vendor", "url"):
             d[k] = d.get(k) or s.get(k)
         d["first_seen"] = min(d["first_seen"], s["first_seen"])
         d["last_seen"] = max(d.get("last_seen") or 0, s.get("last_seen") or 0)
@@ -387,25 +409,94 @@ class Inventory:
     def _event(self, kind: str, mac: str | None, text: str, alert: bool = False) -> None:
         self.store.add_event(kind, mac, text)
         log.info("%s", text)
-        if alert and self.baseline and self.cfg["alert_webhook"]:
-            asyncio.get_event_loop().create_task(self._webhook(kind, mac, text))
+        wanted = self.cfg.get("alert_watch" if kind in ("down", "up") else "alert_new", True)
+        if alert and wanted and self.baseline and self.cfg["alert_webhook"]:
+            asyncio.get_event_loop().create_task(self._send_alert(kind, mac, text))
 
-    async def _webhook(self, kind: str, mac: str | None, text: str) -> None:
+    async def _send_alert(self, kind: str, mac: str | None, text: str) -> None:
+        for delay in (0, 60, 300):  # the Internet may be what just dropped
+            await asyncio.sleep(delay)
+            if not self.cfg["alert_webhook"] or not await self._webhook(kind, mac, text):
+                return
+
+    async def _webhook(self, kind: str, mac: str | None, text: str) -> str | None:
+        """Send one alert. Returns what went wrong, or None."""
         url = self.cfg["alert_webhook"]
+        title = ALERT_TITLES.get(kind, "new device")
         d = self.devices.get(mac or "", {})
         dev = {k: d.get(k) for k in ("mac", "ip", "vendor", "name", "conn")} if d else None
         if self._alert_session is None or self._alert_session.closed:
             self._alert_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10))
         try:
             if "ntfy" in (urlsplit(url).hostname or ""):
-                await self._alert_session.post(url, data=text.encode(), headers={
-                    "Title": "Home network: " + ("device is back" if kind == "back" else "new device"),
-                    "Tags": "warning"})
+                req = {"data": text.encode(), "headers": {
+                    "Title": f"Home network: {title}", "Tags": "white_check_mark" if kind in ("up", "test") else "warning"}}
             else:  # Slack, Discord, Home Assistant and most others accept one of these keys
-                await self._alert_session.post(url, json={"text": text, "content": text, "title": "New device",
-                                                          "event": kind, "device": dev})
-        except Exception as e:  # noqa: BLE001
-            log.warning("Alert webhook failed: %s", e)
+                req = {"json": {"text": text, "content": text, "title": title[0].upper() + title[1:],
+                                "event": kind, "device": dev}}
+            async with self._alert_session.post(url, allow_redirects=False, **req) as r:
+                error = None if r.status < 300 else f"The alert address answered {r.status}" + (
+                    " (it redirects: use the address it points to)" if r.status < 400 else "")
+        except asyncio.TimeoutError:
+            error = "The alert address didn't answer in time"
+        except Exception as e:  # noqa: BLE001 - never put the address itself in the message: it can be a secret
+            error = f"Couldn't reach the alert address ({type(e).__name__})"
+        if error:
+            log.warning("Alert not sent: %s", error)
+        self.alert_state = {"last": time.time(), "error": error}
+        self.notify()
+        return error
+
+    def change_settings(self, changes: dict) -> None:
+        self.saved.update(clean(changes))
+        self._store_settings()
+
+    def reset_settings(self) -> None:
+        self.saved = {}
+        self._store_settings()
+
+    def _store_settings(self) -> None:
+        self.saved = {k: v for k, v in self.saved.items() if v != self.env.get(k)}
+        self.store.set_meta("settings", json.dumps(self.saved))
+        self.cfg = {**self.env, **self.saved}
+        self.notify()
+
+    # ================================================================ Wake-on-LAN and web pages
+    def can_wake(self, d: dict) -> list[str]:
+        """The addresses a wake-up signal can go to. A private MAC changes, and only Wi-Fi uses those."""
+        return [m for m in self.macs_of(d) if not discovery.is_random_mac(m)]
+
+    def wake(self, mac: str) -> None:
+        d = self.devices[mac]
+        macs = self.can_wake(d)
+        if d.get("online"):
+            raise ValueError("This device is already online.")
+        if not macs:
+            raise ValueError("This device uses a private MAC address, so it can't be woken over the network.")
+        if not self.local_ip or not self.subnet or ipaddress.ip_address(self.local_ip) not in self.subnet:
+            raise ValueError("This app isn't on the home network, so it can't send a wake-up signal.")
+        try:
+            discovery.wake(macs, str(self.subnet.broadcast_address), self.local_ip)
+        except OSError as e:
+            raise ValueError(f"The wake-up signal couldn't be sent: {e.strerror or e}") from None
+        self._event("wake", mac, f"Sent a wake-up signal to {display_name(d)}")
+        self.notify()
+
+    def web_page(self, d: dict) -> str | None:
+        """Where the device's own web page is: what you entered, or the first usual web port that was found open."""
+        if d.get("url"):
+            return d["url"]
+        if d.get("is_router"):
+            return self.env["router_url"]
+        try:
+            ip = ipaddress.ip_address(d.get("ip") or "")
+        except ValueError:
+            return None
+        ports = (d.get("signals") or {}).get("ports") or []
+        for port, scheme in WEB_PORTS.items():
+            if port in ports:
+                return f"{scheme}://{ip}" + ("" if port in (80, 443) else f":{port}")
+        return None
 
     def notify(self) -> None:
         self.version += 1
@@ -456,6 +547,9 @@ class Inventory:
                 d["vendor"] = c["vendor"]
             d["mesh_node"] = c["mac"] in parents
             self.save(d)
+        self.store.add_signals([(d["mac"], r["rssi"], d.get("conn")) for d in self.devices.values()
+                                if d.get("online") and d.get("conn") != "wired" and d.get("seen", {}).get("router") == now
+                                and ((r := (d.get("signals") or {}).get("router") or {}).get("rssi") or 0) < 0], now)
         self.rstate["last_clients"] = now
         self.notify()
 
@@ -620,24 +714,38 @@ class Inventory:
         while True:
             await asyncio.sleep(30)
             now = time.time()
-            changed = False
             self.store.set_meta("alive", str(now))
             if self._settle_until and now >= self._settle_until:
                 self.finish_settling()
-            for d in self.devices.values():
-                if d.get("is_router") and self.rstate["ok"]:
-                    d["last_seen"] = now
-                    continue
-                if d.get("online") and now - (d.get("last_seen") or 0) > self.cfg["offline_after"]:
-                    d["online"] = False
-                    self._event("offline", d["mac"], f"{display_name(d)} went offline")
-                    self.store.save_device(d)
-                    changed = True
-            if changed:
+            if self.check_offline(now):
                 self.notify()
-            n += 1
-            if n % 2880 == 0:
+            if n % 2880 == 0:  # at the start too: a NAS that is off every night never runs for a whole day
                 self.store.prune(self.cfg["keep_days"])
+            n += 1
+
+    def check_offline(self, now: float) -> bool:
+        changed = False
+        # If nothing at all has been heard, the trouble is this app's own connection. Don't raise alarms about it.
+        hearing = any(now - (d.get("last_seen") or 0) < 300 for d in self.devices.values()
+                      if not d.get("is_self") and not d.get("is_router"))
+        for d in self.devices.values():
+            if d.get("is_router") and self.rstate["ok"]:
+                d["last_seen"] = now
+                continue
+            gone = d.get("online") and now - (d.get("last_seen") or 0) > self.cfg["offline_after"]
+            if gone:
+                d["online"] = False
+            alarm = (d.get("watch") and not d["online"] and not d.get("down") and not d.get("retired")
+                     and hearing and not self._settle_until)
+            if alarm:
+                d["down"] = d.get("last_seen") or now
+                self._event("down", d["mac"], f"{display_name(d)} is offline (last seen {span(now - d['down'])} ago)", alert=True)
+            elif gone:
+                self._event("offline", d["mac"], f"{display_name(d)} went offline")
+            if gone or alarm:
+                self.store.save_device(d)
+                changed = True
+        return changed
 
     # ================================================================ live traffic
     async def traffic_loop(self) -> None:

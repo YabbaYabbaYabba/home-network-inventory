@@ -45,6 +45,8 @@ def clean(changes: dict) -> dict:
             out[k] = v
         elif k == "alert_webhook":
             out[k] = web_url(v)
+        elif k == "line_monitor":
+            out[k] = web_url(v).rstrip("/")
         else:
             raise ValueError(f"Unknown setting: {str(k)[:40]}")
     return out

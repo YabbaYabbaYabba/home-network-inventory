@@ -23,6 +23,7 @@ from .asus import RouterError, fmt_fp
 from .belongings import CURRENCIES, MAX_FILE
 from .classify import GROUPS, GROUP_IDS
 from .config import BASE, CFG
+from .doctor import Doctor
 from .inventory import IMPORTANT, Inventory
 from .store import Store
 
@@ -150,7 +151,7 @@ async def h_state(request: web.Request):
         "events": {"all": i.store.events(EVENT_PAGE), "important": i.store.events(EVENT_PAGE, kinds=IMPORTANT)},
         "settings": {k: i.cfg[k] for k in ("scan_seconds", "clients_seconds", "offline_after", "port_probe",
                                          "mdns", "ssdp", "netbios", "device_traffic", "live_seconds")}
-                    | {k: i.cfg[k] for k in ("alert_new", "alert_watch", "currency")}
+                    | {k: i.cfg[k] for k in ("alert_new", "alert_watch", "currency", "line_monitor")}
                     # the address itself stays on the server: for ntfy, Slack and Discord it works like a password
                     | {"alerts": urlsplit(i.cfg["alert_webhook"]).hostname or None, "alert_state": i.alert_state,
                        "changed": sorted(i.saved), "currencies": CURRENCIES, "password": bool(CFG["app_password"])},
@@ -292,6 +293,18 @@ async def h_device_wifi(request: web.Request):
         o.update(n=o["n"] + r["n"], total=o["total"] + r["total"], lo=min(o["lo"], r["lo"]), hi=max(o["hi"], r["hi"]))
     return web.json_response({"now": now, "days": days, "step": step, "points": [
         [t, round(o["total"] / o["n"], 1), o["lo"], o["hi"]] for t, o in sorted(slots.items())]})
+
+
+async def h_check(request: web.Request):
+    """What's wrong? `mac` = one device, "home" = everything, nothing = the device that asks, if it is known."""
+    i = inv(request)
+    here = next((d["mac"] for d in i.devices.values() if d.get("online") and d.get("ip") == request.remote
+                 and not d.get("is_router") and not d.get("is_self")), None)
+    want = str((await _body(request)).get("mac") or "")
+    mac = here if not want else None if want == "home" else i.resolve(want.upper())
+    if mac and mac not in i.devices:
+        return web.json_response({"error": "Unknown device"}, status=404)
+    return web.json_response({**await request.app["doctor"].check(mac), "here": here})
 
 
 async def h_forget(request: web.Request):
@@ -518,6 +531,7 @@ def make_app() -> web.Application:
         log.warning("ROUTER_PASSWORD is not set; the router's client list and traffic won't be read.")
     app = web.Application(middlewares=[security], client_max_size=64 * 1024)
     app["inv"] = Inventory(Store(CFG["data"] / "inventory.db"), CFG)
+    app["doctor"] = Doctor(app["inv"])
     app["index"] = index_html()
     r = app.router
     r.add_get("/", h_index)
@@ -529,6 +543,7 @@ def make_app() -> web.Application:
     r.add_post("/api/device/{mac}/{action:merge|split}", h_merge)
     r.add_get("/api/device/{mac}/wifi", h_device_wifi)
     r.add_get("/api/wifi", h_wifi)
+    r.add_post("/api/check", h_check)
     r.add_post("/api/settings", h_settings)
     r.add_post("/api/device/{mac}/wake", h_wake)
     r.add_post("/api/device/{mac}", h_update)

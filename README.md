@@ -65,6 +65,15 @@ It **never** calls `apply.cgi`, so it cannot change a setting.
 
 **Classification** is a set of readable rules in [`app/classify.py`](app/classify.py). Each clue adds points to a group, and the most points wins. The rules that fired appear under the device's *Network details* as "Why *Computers*", with a high, medium or low confidence. Wrong guesses are fixed with one tap, and the fix is kept.
 
+## What's wrong?
+
+Tap **What's wrong?** on Home, or on a device's page. In a few seconds it checks the device, its Wi-Fi, the router and the broadband, names the most likely cause and says what to do. On Home it starts with the device you're holding, if the app knows it.
+
+- **It only blames what it has evidence for.** A likely cause is marked as likely, and anything that couldn't be checked says so instead of showing a tick. The rules are in [`app/doctor.py`](app/doctor.py).
+- **Broadband line.** With [Huawei Line Monitor](https://github.com/YabbaYabbaYabba/huawei-line-monitor), add its address under **Settings → Broadband line** (or `LINE_MONITOR_URL`). Then it can tell a line that is down, dropping or full from a fault at home. Without it, it only knows whether the Internet answers. A line monitor with a password isn't supported.
+- **What leaves your home:** only during a check, the NAS opens a connection to `1.1.1.1` and `9.9.9.9`, sends nothing over it, and looks up `example.com`. Change the addresses with `INTERNET_HOSTS`, or leave it blank to skip the connections.
+- The checks run from the NAS, so they can't see a fault that only affects one phone's own settings.
+
 ## Throughput on the map
 
 | What | Where it comes from | Needs |

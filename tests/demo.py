@@ -1,7 +1,8 @@
 """Try the app with a made-up home: python tests/demo.py, then open http://127.0.0.1:8099
 
 Starts the fake router and the app together, on this computer only, with names, rooms, receipts and Wi-Fi
-history filled in. Everything is kept in a temporary folder and starts afresh each time. Works on Windows too.
+history filled in. To see what "What's wrong?" says about a fault, open http://127.0.0.1:8099/demo/<fault>:
+fine, line, drops, provider, full, slow, names, router, powerline, asleep or unwatched. Everything is kept in a temporary folder and starts afresh each time. Works on Windows too.
 """
 
 import asyncio
@@ -22,13 +23,13 @@ except ImportError:  # Windows. Only the network scan needs it, and that is off 
 ROUTER_PORT, PORT = int(os.environ.get("ROUTER_PORT", "8444")), int(os.environ.get("PORT", "8099"))
 DATA = Path(tempfile.mkdtemp(prefix="inventory-demo-"))
 os.environ.update(ROUTER_URL=f"http://127.0.0.1:{ROUTER_PORT}", ROUTER_USER="admin", ROUTER_PASSWORD="pw", SCAN="0",
-                  DATA_DIR=str(DATA), PORT=str(PORT), ALERT_WEBHOOK_URL="", APP_PASSWORD="", ROUTER_CERT_SHA256="")
+                  DATA_DIR=str(DATA), PORT=str(PORT), LINE_MONITOR_URL=f"http://127.0.0.1:{PORT}/demo/monitor", ALERT_WEBHOOK_URL="", APP_PASSWORD="", ROUTER_CERT_SHA256="")
 sys.path[:0] = [str(Path(__file__).parents[1]), str(Path(__file__).parent)]
 
 from aiohttp import web  # noqa: E402
 
 import fake_asus  # noqa: E402
-from app import server  # noqa: E402
+from app import doctor, server  # noqa: E402
 
 P = fake_asus.P
 # mac: name, group, owner, room
@@ -62,6 +63,55 @@ HOME = {
 PDF = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF"
 
 
+# ---------------------------------------------------------------- faults to try. Nothing here touches a real network.
+FAULTS = ("fine", "line", "drops", "provider", "full", "slow", "names", "router", "powerline", "asleep", "unwatched")
+AWAY = {"powerline": {P + "03", P + "56"}, "asleep": {P + "22"}}  # out of the router's list
+fault = "fine"
+
+
+async def knock(host, port, tries=4):
+    await asyncio.sleep(0.6)
+    if host == "127.0.0.1":
+        return [None, None] if fault == "router" else [0.003] * tries
+    if fault in ("line", "provider", "router"):
+        return [None, None]
+    return [0.31, 0.28, 1.4, 0.35][:tries] if fault == "slow" else [0.014, 0.012, 0.019, 0.013][:tries]
+
+
+async def names_work(server_):
+    return fault not in ("names", "line", "provider", "router")
+
+
+def monitor() -> dict:
+    now = time.time()
+    return {"now": now, "poll_seconds": 300, "router": {"stopped_since": now - 4 * 86400 if fault == "unwatched" else None},
+            "current": {"ts": now - 120, "status": "Down" if fault == "line" else "Up", "ds_rate": 80 if fault == "full" else 500,
+                        "us_rate": 100, "ds_nm": 9.5},
+            "drops": [{"down_ts": now - 4000, "up_ts": now - 3900}] if fault == "drops" else [],
+            "counts": {"h24": 6 if fault == "drops" else 0}}
+
+
+@web.middleware
+async def demo_pages(request, handler):
+    global fault
+    what = request.path.removeprefix("/demo/")
+    if what == "monitor/api/status":
+        return web.json_response(monitor())
+    if request.path.startswith("/demo/") and what in FAULTS:
+        fault = what
+        inv = request.app["inv"]
+        fake_asus.OFFLINE = {"AE:21:0F:88:12:35"} | AWAY.get(fault, set())
+        for d in inv.devices.values():  # as if it had happened a while ago
+            if d["mac"] in AWAY.get(fault, ()):
+                d.update(online=False, last_seen=time.time() - 1500)
+        if fault == "powerline":
+            inv.update_device(P + "56", {"via": P + "03"})
+        await inv.router_clients()
+        request.app["doctor"].at = 0
+        raise web.HTTPFound("/")
+    return await handler(request)
+
+
 async def fill(inv) -> None:
     while not inv.rstate["last_clients"]:
         await asyncio.sleep(0.2)
@@ -91,7 +141,9 @@ async def fill(inv) -> None:
 
 
 async def main() -> None:
+    doctor.knock, doctor.names_work, doctor.REUSE = knock, names_work, 0
     app = server.make_app()
+    app.middlewares.append(demo_pages)
     app.on_startup.append(server.on_start)
     app.on_cleanup.append(server.on_stop)
     runners = []

@@ -33,10 +33,21 @@
   <!-- HOME -->
   <section class="view" id="view-home">
     <div class="hero" id="hero"></div>
+    <button class="btn wide-btn" id="ask" data-check="">What's wrong?</button>
     <div class="card list" id="actions" hidden></div>
     <h2 class="list-h" id="rooms-h"></h2>
     <div class="card list" id="rooms"></div>
     <div class="card list"><button class="line" data-go="activity"><span class="main">Recent activity</span><span class="chev">›</span></button></div>
+  </section>
+
+  <!-- WHAT'S WRONG? -->
+  <section class="view" id="view-check" hidden>
+    <div class="hero" id="ck-head" role="status"></div>
+    <div id="ck-body"></div>
+    <div class="row ck-again">
+      <select id="ck-what" aria-label="What to check"></select>
+      <button class="btn" id="ck-run">Check again</button>
+    </div>
   </section>
 
   <!-- THINGS -->
@@ -150,6 +161,7 @@
   <section class="view" id="view-settings" hidden>
     <div class="card" id="alerts-card"></div>
     <div class="card" id="items-card"></div>
+    <div class="card" id="line-card"></div>
     <div class="card" id="scan-card"></div>
     <div class="card" id="router-card"></div>
     <footer id="footer"></footer>

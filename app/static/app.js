@@ -134,7 +134,7 @@ function render() {
   if (!S.state) return;
   renderBanners();
   renderChoices();
-  ({ home: renderHome, things: renderThings, map: renderMap, tidy: renderReview, settings: renderRouter, labels: renderLabels, activity: () => {
+  ({ home: renderHome, check: renderCheck, things: renderThings, map: renderMap, tidy: renderReview, settings: renderRouter, labels: renderLabels, activity: () => {
     renderEvents();
     // keep a search current too, unless older pages have been opened
     if (filtered() && !S.act.paged && S.act.version !== S.version) fetchEvents().then(renderEvents, () => {});
@@ -171,6 +171,7 @@ document.addEventListener("click", async (e) => {
     if (act === "resume") await api("/api/router", { action: "resume" });
     if (act === "pause") await api("/api/router", { action: "pause", minutes: 15 });
     if (act === "alert-save") { await api("/api/settings", { alert_webhook: $("#hook").value }); $("#hook").value = ""; }
+    if (act === "line-save") { await api("/api/settings", { line_monitor: $("#line-url").value }); $("#line-url").blur(); }
     if (act === "alert-remove" && confirm("Stop sending alerts to this address?")) await api("/api/settings", { alert_webhook: "" });
     if (act === "alert-test") { await api("/api/settings", { action: "test" }); b.textContent = "Sent"; await new Promise((r) => setTimeout(r, 1500)); }
     if (act === "settings-reset" && confirm("Go back to the settings in .env, including its alert address?")) await api("/api/settings", { action: "reset" });
@@ -188,7 +189,7 @@ document.addEventListener("click", async (e) => {
 
 // ------------------------------------------------------------------ views
 // Home, Things and Map are the tabs. The others open from one of them and have a Back button.
-const TITLES = { home: "Home", things: "Things", map: "Map", tidy: "To sort out", activity: "Activity", settings: "Settings", labels: "Print labels" };
+const TITLES = { home: "Home", things: "Things", map: "Map", check: "What's wrong?", tidy: "To sort out", activity: "Activity", settings: "Settings", labels: "Print labels" };
 const TABS = ["home", "things", "map"];
 const LIVE = ["things", "map"]; // views that show traffic
 
@@ -296,6 +297,64 @@ function renderHome() {
     : st.groups.map((g) => [g, mine.filter((t) => t.dev && t.dev.group === g.id)]).filter(([, l]) => l.length).map(([g, l]) => line(g.label, l, `data-type="${g.id}"`)).join("");
 }
 $("#actions").addEventListener("click", (e) => { if (e.target.closest("#todo-more")) { S.allTodo = true; renderHome(); } });
+
+// ------------------------------------------------------------------ WHAT'S WRONG?
+// S.check = the check on screen: mac ("" = the device you're holding, "home" = everything), busy, res, err.
+const MARKS = { ok: "M5 12.5l4.5 4.5L19 7.5", warn: "M12 6v7M12 17.5h.01", bad: "M7 7l10 10M17 7L7 17", unknown: "M7 12h10" };
+const STEP_ICON = { wifi: "wifi", router: "router", net: "globe" };
+const STATE_WORD = { ok: "fine", warn: "needs a look", bad: "problem", unknown: "not checked" };
+async function runCheck(mac) {
+  const c = S.check = { mac, busy: true };
+  closeSheet();
+  goTo("check");
+  try { c.res = await api("/api/check", { mac }); if (!mac) c.mac = c.res.about || "home"; }
+  catch (e) { c.err = e instanceof TypeError ? "net" : e.message; }
+  c.busy = false;
+  if (S.check === c && S.view === "check") { checkKey = ""; renderCheck(); }
+}
+let checkKey = "";
+function renderCheck() {
+  const c = S.check;
+  if (!c) { runCheck(""); return; } // the page was reloaded here
+  const key = `${c.mac}|${c.busy}|${c.res?.checked}|${S.state.devices.length}`;
+  if (key === checkKey || document.activeElement === $("#ck-what")) return; // the 15-second refresh must not redraw it
+  checkKey = key;
+  const r = c.res, one = byMac()[c.busy ? c.mac : r?.about], here = r?.here || S.here;
+  S.here = here;
+  const v = r?.verdict;
+  $("#ck-head").className = `hero ${c.busy ? "" : !r ? "bad" : r.ok ? (r.steps.some((s) => s.state === "unknown") ? "" : "ok") : r.steps.some((s) => s.state === "bad") ? "bad" : "warn"}`;
+  const about = c.busy ? (one ? `Checking ${one.name} and everything it depends on` : "This takes a few seconds")
+    : one ? `${one.name}${one.mac === here ? ", the device you're using" : ""}` : "Your whole home";
+  $("#ck-head").innerHTML = `<h2>${c.busy ? "Checking…" : esc(v ? v.title : "The check didn't finish")}</h2><div class="hint"><i></i>${esc(about)}</div>`;
+  if (c.err) $("#ck-body").innerHTML = `<div class="card">${c.err === "net" ? "This device can't reach the app on your NAS. Check that it is on your home Wi-Fi, not a guest network or mobile data." : esc(c.err)}</div>`;
+  else {
+    const steps = r ? r.steps : [...(c.mac && c.mac !== "home" ? [{ key: "device", name: one?.name || "Device" }] : []), { key: "wifi", name: "Wi-Fi" }, { key: "router", name: "Router" }, { key: "net", name: "Broadband" }];
+    const chain = `<div class="card list">${steps.map((s) => `<div class="line step ${s.state || "wait"}"><span class="ico">${svgIcon(s.key === "device" ? (one ? iconFor(one) : "box") : STEP_ICON[s.key])}</span>
+      <span class="main"><b>${esc(s.name)}</b><span class="hint">${esc(s.text || "Checking…")}</span></span>${s.state ? `<span class="mark" role="img" aria-label="${STATE_WORD[s.state]}"><svg viewBox="0 0 24 24"><path d="${MARKS[s.state]}"/></svg></span>` : ""}</div>`).join("")}</div>`;
+    const go = !v ? "" : [v.wake && `<button class="btn primary" id="ck-wake">Wake it up</button>`,
+      v.open && byMac()[v.open] && v.open !== r.about && `<button class="btn" data-open="${v.open}">Open ${esc(trunc(byMac()[v.open].name, 24))}</button>`,
+      v.weak && `<button class="btn" data-go="things" data-filter="weak">Show them</button>`].filter(Boolean).join("");
+    const line = S.state.settings.line_monitor;
+    $("#ck-body").innerHTML = (v ? `<div class="card ck-say"><p>${esc(v.text)}</p>${v.fix.length ? `<h3>${r.ok ? "Still having trouble?" : "What to do"}</h3><ol>${v.fix.map((x) => `<li>${esc(x)}</li>`).join("")}</ol>` : ""}
+        ${!r.ok && !v.sure ? '<div class="hint">This is the most likely cause, not a certain one.</div>' : ""}${go ? `<div class="actions">${go}</div>` : ""}<div class="hint" id="ck-msg" role="status"></div></div>` : "")
+      + (r ? `<h2 class="list-h">What was checked</h2>` : "") + chain
+      + (r?.also.length ? `<h2 class="list-h">Also found</h2><div class="card list">${r.also.map((a) => `<details class="fold"><summary>${esc(a.title)}</summary><p>${esc(a.text)}</p><ol>${a.fix.map((x) => `<li>${esc(x)}</li>`).join("")}</ol></details>`).join("")}</div>` : "")
+      + (r && line ? `<a class="link ck-line" href="${esc(line)}" target="_blank" rel="noopener noreferrer">Open the line monitor</a>` : "");
+    if ($("#ck-wake")) $("#ck-wake").onclick = async (e) => {
+      e.currentTarget.disabled = true;
+      try { await api(`/api/device/${v.wake}/wake`, {}); $("#ck-msg").textContent = "Signal sent. If the device allows it, it comes online in a minute or two."; }
+      catch (err) { $("#ck-msg").textContent = err.message; }
+    };
+  }
+  const list = active().filter((d) => !d.is_router).sort((a, b) => a.name.localeCompare(b.name));
+  $("#ck-what").innerHTML = `<option value="home">The whole home</option>${here && byMac()[here] ? `<option value="${here}">This device (${esc(byMac()[here].name)})</option>` : ""}
+    ${list.filter((d) => d.mac !== here).map((d) => `<option value="${d.mac}">${esc(d.name)}</option>`).join("")}`;
+  $("#ck-what").value = c.mac || "home";
+  $("#ck-what").disabled = $("#ck-run").disabled = c.busy;
+}
+$("#ck-what").onchange = (e) => { const m = e.target.value; e.target.blur(); runCheck(m); };
+$("#ck-run").onclick = () => runCheck(S.check.mac);
+document.addEventListener("click", (e) => { const b = e.target.closest("[data-check]"); if (b) runCheck(b.dataset.check); });
 
 // ------------------------------------------------------------------ MAP
 const HUB_ORDER = ["wired", "2.4 GHz", "5 GHz", "5 GHz-2", "6 GHz", "6 GHz-2"];
@@ -1339,6 +1398,10 @@ function renderSettings() {
   }
   if (!busy("#items-card")) $("#items-card").innerHTML = `<h2>Purchases</h2><label class="set"><span class="main"><b>Currency</b><span class="hint">Used for every price</span></span>
     <select data-set="currency">${se.currencies.map((c) => `<option ${c === se.currency ? "selected" : ""}>${c}</option>`).join("")}</select></label>`;
+  if (!busy("#line-card")) $("#line-card").innerHTML = `<h2>Broadband line</h2>
+    <div class="hint">If you run a line monitor such as Huawei Line Monitor, <b>What's wrong?</b> can tell a line fault from a fault at home. Leave this empty if you don't.</div>
+    <div class="row hook"><input type="text" id="line-url" inputmode="url" placeholder="http://192.168.50.10:8087" value="${esc(se.line_monitor || "")}" aria-label="Line monitor address" autocomplete="off" maxlength="500">
+      <button class="btn small primary" data-act="line-save">Save</button></div>`;
   if (!busy("#scan-card")) $("#scan-card").innerHTML = `<div class="row between"><h2>Finding devices</h2>
     <button class="btn small" data-act="scan" ${!sc.enabled || sc.running ? "disabled" : ""}>${sc.running ? "Scanning…" : "Scan now"}</button></div>
     <div class="hint">${sc.enabled ? `Scanning ${esc(sc.subnet || "")}. Last scan ${esc(ago(sc.last))}${sc.last ? `, ${sc.found} answered` : ""}.` : `The network scan is off. ${esc(sc.error || "")}`}</div>
@@ -1361,7 +1424,7 @@ $("#view-settings").addEventListener("change", async (e) => {
   } catch (err) { alert(err.message); }
   loadState(true);
 });
-$("#view-settings").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.id === "hook") $("[data-act=alert-save]").click(); });
+$("#view-settings").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.id === "hook") $("[data-act=alert-save]").click(); if (e.key === "Enter" && e.target.id === "line-url") $("[data-act=line-save]").click(); });
 
 // ------------------------------------------------------------------ ONE THING
 // The panel for a device or an item. It opens for reading; Edit turns it into a form that saves each field as you leave it.
@@ -1506,6 +1569,7 @@ function readView(t, d) {
     fact("Warranty", warrantyTag(o)),
     fact("Notes", t.notes ? `<span class="notes">${esc(t.notes)}</span>` : ""),
   ].join("");
+  if (d && !d.is_router && !d.retired) act.push(`<button class="btn" data-check="${d.mac}">${svgIcon("question")}What's wrong?</button>`);
   return `${d && !d.approved ? newCard(d) : ""}
     ${act.length ? `<div class="actions main-actions">${act.join("")}</div>` : ""}<div class="hint center" id="f-top" role="status"></div>
     ${facts ? `<div class="card list">${facts}</div>` : ""}

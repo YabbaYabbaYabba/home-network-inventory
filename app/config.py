@@ -30,6 +30,16 @@ def flag(name: str, default: bool) -> bool:
     return env(name, "1" if default else "0").lower() in ("1", "true", "yes", "on")
 
 
+def hosts(text: str) -> list[tuple[str, int]]:
+    """"1.1.1.1:443, 9.9.9.9" -> [("1.1.1.1", 443), ("9.9.9.9", 443)]"""
+    out = []
+    for part in text.split(","):
+        host, _, port = part.strip().partition(":")
+        if host:
+            out.append((host, int(port or 443)))
+    return out
+
+
 CFG = {
     "router_url": env("ROUTER_URL", "https://192.168.50.1:8443").rstrip("/"),
     "router_user": env("ROUTER_USER", "admin"),
@@ -51,6 +61,9 @@ CFG = {
     "alert_new": True,    # these two are changed in the page
     "alert_watch": True,
     "currency": env("CURRENCY", "EUR").upper(),
+    "line_monitor": env("LINE_MONITOR_URL").rstrip("/"),
+    # What's wrong? opens a connection to these to see if the Internet answers. Blank turns that off.
+    "internet_hosts": hosts(env("INTERNET_HOSTS", "1.1.1.1:443,9.9.9.9:443")),
     "app_password": env("APP_PASSWORD"),
     "tz": env("TZ", "UTC"),
     "port": int(env("PORT", "8089")),

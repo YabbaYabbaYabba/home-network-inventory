@@ -102,6 +102,31 @@ textarea { min-height: 84px; resize: vertical; }
 .hero .hint { font-size: 16px; margin-top: 6px; }
 .hero i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--c); margin-right: 8px; }
 
+.wide-btn { display: block; width: 100%; padding: 13px 16px; margin: 0 0 14px; font-weight: 600; font-size: 16px; background: var(--card); color: var(--accent); border-radius: 14px; }
+
+/* what's wrong? */
+.ck-say p, .fold p { margin: 0; }
+.ck-say ol, .fold ol { margin: 6px 0 0; padding-left: 22px; }
+.ck-say li, .fold li { margin: 5px 0; }
+.ck-say .hint { margin-top: 10px; }
+.ck-say .hint:empty { display: none; }
+#ck-body .fold ol { padding-bottom: 12px; }
+.line.step { cursor: default; }
+.line.step .hint { white-space: normal; }
+.step .mark { flex: none; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; background: var(--c); }
+.step .mark svg { width: 14px; height: 14px; fill: none; stroke: var(--card); stroke-width: 3.4; stroke-linecap: round; stroke-linejoin: round; }
+.step { --c: var(--muted); }
+.step.ok { --c: var(--good); }
+.step.warn { --c: var(--warn); color: inherit; }
+.step.bad { --c: var(--bad); color: inherit; }
+.step.wait .ico { animation: wait 1.2s ease-in-out infinite alternate; }
+@keyframes wait { to { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .step.wait .ico { animation: none; } }
+.ck-again { margin: 20px 0 8px; }
+.ck-again select { flex: 1; min-width: 0; background: var(--card); }
+.ck-again .btn { flex: none; }
+.ck-line { display: block; margin: 0 4px 14px; }
+
 /* rows, used by every list */
 .line {
   appearance: none; border: 0; border-bottom: 1px solid var(--faint); background: none; color: inherit; font: inherit; text-align: left;

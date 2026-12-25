@@ -74,6 +74,19 @@ Tap **What's wrong?** on Home, or on a device's page. In a few seconds it checks
 - **What leaves your home:** only during a check, the NAS opens a connection to `1.1.1.1` and `9.9.9.9`, sends nothing over it, and looks up `example.com`. Change the addresses with `INTERNET_HOSTS`, or leave it blank to skip the connections.
 - The checks run from the NAS, so they can't see a fault that only affects one phone's own settings.
 
+## Wi-Fi fixes
+
+A device with weak Wi-Fi gets **Improve its Wi-Fi** on its page, with the things worth trying, easiest first: use 2.4 GHz, move it, give the router more room, add a Wi-Fi point, use a cable. What makes no sense is left out, such as moving a phone. **Fix it** in *What's wrong?* leads there.
+
+Do one, then tap **I've done this**. The app compares the signal with the day before: a first impression after about ten minutes, and the answer after a day, because signals change between day and night. The answer is honest:
+
+- A change of less than 5 dB is called no difference. Signals wander that much by themselves.
+- Changing to 2.4 GHz or a cable only counts once the device has really changed. If it stays where it was, the app says so.
+- What didn't help isn't suggested again.
+- One fix at a time per device, or you couldn't tell which one helped.
+
+It measures signal strength, not speed. The app can't change a device's Wi-Fi for you. The rules are in [`app/fixes.py`](app/fixes.py).
+
 ## Throughput on the map
 
 | What | Where it comes from | Needs |

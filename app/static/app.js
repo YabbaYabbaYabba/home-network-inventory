@@ -248,9 +248,13 @@ function todo() {
   const fresh = all.filter((d) => !d.approved).sort((a, b) => b.first_seen - a.first_seen);
   if (fresh.length === 1) out.push({ icon: "question", c: "warn", t: `Do you know “${fresh[0].name}”?`, s: `New on your network, ${when(fresh[0].first_seen)}`, go: `data-open="${fresh[0].mac}"` });
   else if (fresh.length) out.push({ icon: "question", c: "warn", t: `${fresh.length} new devices`, s: names(fresh), go: 'data-go="tidy"' });
+  for (const d of all.filter((d) => d.fix)) {
+    const f = d.fix, [t, c] = f.on ? ["", "info"] : FIX_SAYS[f.result];
+    out.push({ icon: "wifi", c, t: f.on ? `Checking a fix: ${d.name}` : `${d.name}: ${t.charAt(0).toLowerCase() + t.slice(1)}`, s: f.on ? soFar(f) : FIX_DID[f.kind], go: `data-open="${d.mac}"` });
+  }
   // weak Wi-Fi is about a place more than a device, so a room gets one line
   const spots = new Map();
-  for (const d of all.filter(isWeak).sort((a, b) => a.rssi - b.rssi)) spots.set(d.room || d.mac, [...(spots.get(d.room || d.mac) || []), d]);
+  for (const d of all.filter((d) => isWeak(d) && !d.fix).sort((a, b) => a.rssi - b.rssi)) spots.set(d.room || d.mac, [...(spots.get(d.room || d.mac) || []), d]);
   for (const l of spots.values()) {
     out.push(l.length > 1 ? { icon: "wifi", c: "warn", t: `Weak Wi-Fi: ${l[0].room}`, s: `Affects ${names(l)}`, go: `data-go="things" data-filter="weak" data-room="${esc(l[0].room)}"` }
       : { icon: "wifi", c: "warn", t: `${l[0].name} has weak Wi-Fi`, s: l[0].room || connLabel(l[0].conn), go: `data-open="${l[0].mac}"` });
@@ -270,7 +274,7 @@ function todo() {
 const SHOWN = 3;
 function renderHome() {
   const st = S.state, all = active(), r = st.router, list = todo(), on = all.filter((d) => d.online).length;
-  const down = all.filter((d) => d.down && d.watch), urgent = list.filter((i) => i.c !== "info");
+  const down = all.filter((d) => d.down && d.watch), urgent = list.filter((i) => i.c === "bad" || i.c === "warn");
   const [cls, title] = r.ok === false && !r.paused ? ["bad", "Can't reach the router"]
     : down.length ? ["bad", down.length === 1 ? `${down[0].name} is offline` : `${down.length} important devices are offline`]
     : r.paused ? ["warn", "Paused for now"]
@@ -297,6 +301,58 @@ function renderHome() {
     : st.groups.map((g) => [g, mine.filter((t) => t.dev && t.dev.group === g.id)]).filter(([, l]) => l.length).map(([g, l]) => line(g.label, l, `data-type="${g.id}"`)).join("");
 }
 $("#actions").addEventListener("click", (e) => { if (e.target.closest("#todo-more")) { S.allTodo = true; renderHome(); } });
+
+// ------------------------------------------------------------------ WI-FI FIXES
+// Suggest something to try, then compare the signal with the day before. The measuring is done in app/fixes.py.
+const FIX_DID = { band: "Using 2.4 GHz", move: "Moving it", router: "Moving the router", point: "Adding a Wi-Fi point", cable: "Using a cable" };
+const FIX_SAYS = {
+  fixed: ["It worked", "good"], better: ["Better, but still weak", "warn"], same: ["That made no difference", "warn"], worse: ["That made it worse", "warn"],
+  undone: ["Its connection didn't change", "info"], hidden: ["The signal can't be seen any more", "info"], unknown: ["Not enough readings to tell", "info"],
+};
+const FIX_WAIT = {
+  band: "It is still on the faster band. Choose the 2.4 GHz network on the device itself.", cable: "It is still on Wi-Fi. Turn its Wi-Fi off once the cable is in.",
+  hidden: "It now connects through something your router doesn't manage, so its signal can't be seen from here.",
+};
+const SO_FAR = { fixed: "much better", better: "better, but still weak", same: "no real difference", worse: "worse" };
+const soFar = (f) => (f.waiting ? { band: "Still on the faster band", cable: "Still on Wi-Fi", hidden: "Its signal can't be seen" }[f.waiting] : f.result ? `So far: ${SO_FAR[f.result]}` : "Collecting the first readings");
+function fixCompare(f) {
+  const row = (l, m) => fact(l, `${bars({ online: true, conn: "", rssi: Math.round(m.avg) })} ${signalWord(m.avg)} <span class="hint">${dbm(m.avg)} dBm</span>`);
+  return `<div class="compare">${row("Before", f.before)}${f.after ? row(f.on ? "Now" : "After", f.after) : ""}</div>`;
+}
+function fixCard(d) {
+  const f = d.fix, w = d.wifi || {}, out = [];
+  if (f?.on) {
+    return `<div class="card fix" id="fix-card"><h2>${f.waiting ? "Not done yet?" : f.result ? `So far: ${SO_FAR[f.result]}` : "Checking if it helps"}</h2>
+      <div class="hint">${esc(FIX_DID[f.kind])}, since ${esc(when(f.at))}</div>${fixCompare(f)}
+      <p>${f.waiting ? FIX_WAIT[f.waiting] : f.result ? `You get the final answer after ${esc(when(f.at + 86400))}. Signals change through the day, so one good hour isn't proof.` : "The first result takes about ten minutes. Leave the device switched on."}</p>
+      <div class="actions"><button class="btn small" data-fix="cancel">Stop checking</button></div></div>`;
+  }
+  if (f) {
+    const more = f.result !== "fixed" && w.needed && w.options.length;
+    out.push(`<div class="card fix" id="fix-card"><h2>${FIX_SAYS[f.result][0]}</h2><div class="hint">${esc(FIX_DID[f.kind])}, checked until ${esc(when(f.end))}</div>${fixCompare(f)}
+      ${more ? "<p>There is more you can try below.</p>" : ""}<div class="actions"><button class="btn small" data-fix="seen">OK</button></div></div>`);
+  }
+  if (!w.needed || !(w.options.length || w.tried.length)) return out.join("");
+  const tried = w.tried.filter((x) => x !== f && x.end !== f?.end && !["undone", "unknown"].includes(x.result));
+  out.push(`<div class="card list fix" ${f ? "" : 'id="fix-card"'}><h2>Improve its Wi-Fi</h2><div class="hint">${w.options.length ? "Try one, then tap “I've done this”. The app measures whether it helped." : "Everything here has been tried. A stronger router or a Wi-Fi point in another spot is what is left."}</div>
+    ${w.options.map((o, i) => `<details class="fold" id="fix-${o.kind}" ${i ? "" : "open"}><summary>${esc(o.title)}</summary><p>${esc(o.do)}</p><ol>${o.steps.map((s) => `<li>${esc(s)}</li>`).join("")}</ol>
+      <div class="actions"><button class="btn small ${i ? "" : "primary"}" data-fix="start" data-kind="${o.kind}">I've done this</button></div></details>`).join("")}
+    ${tried.length ? `<div class="tried hint">Already tried: ${tried.slice(0, 4).map((x) => `${esc(FIX_DID[x.kind].toLowerCase())} (${esc(FIX_SAYS[x.result][0].toLowerCase())})`).join(", ")}</div>` : ""}</div>`);
+  return out.join("");
+}
+function bindFix(d) {
+  $$("#sh-body [data-fix]").forEach((b) => (b.onclick = async () => {
+    b.disabled = true;
+    try {
+      const nd = await api(`/api/device/${d.mac}/fix`, { action: b.dataset.fix, kind: b.dataset.kind });
+      await loadState(true);
+      if (S.sel !== d.mac) return;
+      S.full = nd;
+      renderSheet();
+      $("#sh-scroll").scrollTop = 0;
+    } catch (err) { b.disabled = false; say(err.message, true); }
+  }));
+}
 
 // ------------------------------------------------------------------ WHAT'S WRONG?
 // S.check = the check on screen: mac ("" = the device you're holding, "home" = everything), busy, res, err.
@@ -331,7 +387,7 @@ function renderCheck() {
     const steps = r ? r.steps : [...(c.mac && c.mac !== "home" ? [{ key: "device", name: one?.name || "Device" }] : []), { key: "wifi", name: "Wi-Fi" }, { key: "router", name: "Router" }, { key: "net", name: "Broadband" }];
     const chain = `<div class="card list">${steps.map((s) => `<div class="line step ${s.state || "wait"}"><span class="ico">${svgIcon(s.key === "device" ? (one ? iconFor(one) : "box") : STEP_ICON[s.key])}</span>
       <span class="main"><b>${esc(s.name)}</b><span class="hint">${esc(s.text || "Checking…")}</span></span>${s.state ? `<span class="mark" role="img" aria-label="${STATE_WORD[s.state]}"><svg viewBox="0 0 24 24"><path d="${MARKS[s.state]}"/></svg></span>` : ""}</div>`).join("")}</div>`;
-    const go = !v ? "" : [v.wake && `<button class="btn primary" id="ck-wake">Wake it up</button>`,
+    const go = !v ? "" : [v.try_fix && byMac()[v.try_fix] && `<button class="btn primary" data-open="${v.try_fix}" data-to-fix="1">${byMac()[v.try_fix].fix?.on ? "See if it's helping" : "Fix it"}</button>`, v.wake && `<button class="btn primary" id="ck-wake">Wake it up</button>`,
       v.open && byMac()[v.open] && v.open !== r.about && `<button class="btn" data-open="${v.open}">Open ${esc(trunc(byMac()[v.open].name, 24))}</button>`,
       v.weak && `<button class="btn" data-go="things" data-filter="weak">Show them</button>`].filter(Boolean).join("");
     const line = S.state.settings.line_monitor;
@@ -919,7 +975,7 @@ $("#item-print").onclick = () => { $("#more").open = false; startLabels(owned().
 document.addEventListener("click", (e) => { if (!e.target.closest("#more")) $("#more").open = false; });
 document.addEventListener("click", (e) => {
   const r = e.target.closest("[data-open]");
-  if (r && !e.target.closest("[data-act], a")) openSheet(r.dataset.open, { edit: !!r.dataset.edit });
+  if (r && !e.target.closest("[data-act], a")) openSheet(r.dataset.open, { edit: !!r.dataset.edit, fix: !!r.dataset.toFix });
 });
 
 // ------------------------------------------------------------------ WI-FI SIGNAL
@@ -1449,6 +1505,7 @@ async function openSheet(ref, o = {}) {
     } catch (e) { if (S.sel === ref) $("#sh-body").innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
   }
   renderSheet();
+  if (o.fix) $("#fix-card")?.scrollIntoView({ block: "center" });
 }
 function refreshSheetHeader() {
   const t = S.sel === "new" ? { name: "New item", icon: "box" } : thingOf(S.sel);
@@ -1542,7 +1599,7 @@ function renderSheet() {
   const d = S.full;
   $("#sh-body").innerHTML = S.edit ? editForm(t, d) : readView(t, d);
   for (const el of $$("#sh-body .fold")) {
-    el.open = !!S.folds[el.id];
+    el.open = S.folds[el.id] ?? el.open;
     el.ontoggle = () => { S.folds[el.id] = el.open; if (el.id === "sig-box" && el.open) loadSignal(d, 1).catch(() => {}); };
   }
   if ($("#files")) bindFiles(t.ref);
@@ -1572,6 +1629,7 @@ function readView(t, d) {
   if (d && !d.is_router && !d.retired) act.push(`<button class="btn" data-check="${d.mac}">${svgIcon("question")}What's wrong?</button>`);
   return `${d && !d.approved ? newCard(d) : ""}
     ${act.length ? `<div class="actions main-actions">${act.join("")}</div>` : ""}<div class="hint center" id="f-top" role="status"></div>
+    ${d ? fixCard(d) : ""}
     ${facts ? `<div class="card list">${facts}</div>` : ""}
     ${d && !d.is_self ? `<div class="card list"><label class="set"><span class="main">Tell me if it goes offline</span><input type="checkbox" class="switch" data-k="watch" ${d.watch ? "checked" : ""}></label></div>` : ""}
     ${filesBox()}
@@ -1644,6 +1702,7 @@ function bindRead(t, d) {
   };
   if (!d) return;
   const reload = async () => { const nd = await api(`/api/device/${d.mac}`); if (S.sel !== d.mac) return false; S.full = nd; renderSheet(); return true; };
+  bindFix(d);
   loadSignal(d, 1).catch(() => {});
   $$("#sig-box [data-days]").forEach((b) => (b.onclick = () => loadSignal(d, +b.dataset.days).catch(() => {})));
   if ($("#f-know")) $("#f-know").onclick = async (e) => {

@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from . import discovery, dnsmsg
+from . import discovery, dnsmsg, fixes
 from .asus import RouterError
 
 log = logging.getLogger("doctor")
@@ -303,21 +303,15 @@ def _wifi(inv, d: dict, now: float, causes: list) -> dict:
     if v > WEAK:
         if share is not None and share >= .25:
             causes.append(_cause("Its Wi-Fi comes and goes", f"The signal is fine now, but it was weak for {round(share * 100)}% of the last day.",
-                                 ["If it moves around, it is probably used where the signal doesn't reach well.",
-                                  "If it stays in one place, check what stands between it and the router: metal, mirrors, a closed cupboard."], sure=False, open=d["mac"]))
+                                 fixes.advice(inv, d), sure=False, try_fix=d["mac"]))
             return _step("wifi", "Wi-Fi", "warn", f"Fine now, weak for {round(share * 100)}% of the day")
         return _step("wifi", "Wi-Fi", "ok", f"{'Strong' if v >= -60 else 'Good'} signal, {band}")
     very = v <= VERY_WEAK
     near = [o["name"] for o in inv.devices.values() if o is not d and d.get("room") and o.get("room") == d["room"] and (_rssi(o) or 0) <= WEAK]
-    fix = []
-    if band.startswith(("5", "6")):
-        fix.append(f"Connect it to the 2.4 GHz network if your router shows one. It reaches further than {band}.")
-    fix.append("Move it, or whatever stands between it and the router: metal, mirrors and thick walls block the most.")
-    fix.append(f"Add a Wi-Fi point near the {d['room']}. It would help {_join(near)} too." if near else "If it can take a cable, that solves it for good.")
     causes.append(_cause(f"{'Very weak' if very else 'Weak'} Wi-Fi" + (f" in the {d['room']}" if near else ""),
                          f"{d['name']} is too far from {'the mesh point' if d.get('mesh_parent') else 'the router'} to work well."
                          + (f" It has been like this {'all day' if share >= .95 else f'for {round(share * 100)}% of the last day'}." if share is not None and share >= .5 else ""),
-                         fix, open=d["mac"]))
+                         fixes.advice(inv, d), try_fix=d["mac"]))
     return _step("wifi", "Wi-Fi", "bad" if very else "warn", f"{'Very weak' if very else 'Weak'} signal, {band}")
 
 

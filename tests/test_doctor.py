@@ -124,8 +124,8 @@ def test_wifi_faults():
         add(i, A, "Laptop", "Office", rssi=-80, conn="2.4 GHz")
         add(i, C, "Plug", "Office", rssi=-79, conn="2.4 GHz")
     r = ask(on_24, A)
-    assert r["verdict"]["title"] == "Weak Wi-Fi in the Office" and "Plug" in r["verdict"]["fix"][-1]
-    assert not any("2.4 GHz network" in x for x in r["verdict"]["fix"])
+    assert r["verdict"]["title"] == "Weak Wi-Fi in the Office" and "Plug" in " ".join(r["verdict"]["fix"])
+    assert not any("2.4 GHz" in x for x in r["verdict"]["fix"])
     r = ask(on_24)
     assert r["verdict"]["title"] == "Weak Wi-Fi in the Office" and r["verdict"]["weak"]
     # a dead connection matters more than a weak signal, which matters more than a slow line

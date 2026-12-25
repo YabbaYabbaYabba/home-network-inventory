@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from . import discovery, naming
+from . import discovery, fixes, naming
 from .asus import AsusRouter, AuthError, CertChanged, LockedOut, RouterError, band_name, fmt_fp
 from .belongings import Belongings, clean_own, merge_own
 from .classify import GROUP_IDS, classify, model_text, wifi_only
@@ -27,7 +27,7 @@ except ImportError:  # pragma: no cover
 
 
 IMPORTANT = ["new", "ip", "cert", "approved", "forgot", "baseline", "back", "retired", "merged", "gap",
-             "down", "up"]
+             "down", "up", "fix"]
 SETTLE_SECONDS = 300      # after a start, collect who is there before logging anyone as online
 ALERT_TITLES = {"back": "device is back", "down": "device offline", "up": "device back online", "test": "test alert"}
 WEB_PORTS = {80: "http", 443: "https", 8080: "http", 8443: "https", 5000: "http", 5001: "https"}
@@ -559,6 +559,10 @@ class Inventory:
         self.store.add_signals([(d["mac"], r["rssi"], d.get("conn")) for d in self.devices.values()
                                 if d.get("online") and d.get("conn") != "wired" and d.get("seen", {}).get("router") == now
                                 and ((r := (d.get("signals") or {}).get("router") or {}).get("rssi") or 0) < 0], now)
+        for d in list(self.devices.values()):
+            if d.get("fix") and (d.get("seen") or {}).get("router") == now:
+                fixes.reading(self, d, now)
+                self.save(d)
         self.rstate["last_clients"] = now
         self.notify()
 

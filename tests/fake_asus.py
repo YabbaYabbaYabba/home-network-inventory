@@ -66,6 +66,7 @@ DEVICES = [
 NEWCOMER = ("E2:11:4F:9A:00:01", "", "", "2", 199, 0.5)
 WEAK = {P + "62": -88, P + "54": -78}  # far from the router
 OFFLINE = {"AE:21:0F:88:12:35"}  # in the router's history but switched off
+BAND: dict = {}  # mac -> isWL, for a device that has changed band
 BEHIND_MESH = {"6E:4B:7C:21:90:AA", P + "60", P + "70"}
 
 COUNTERS: dict = {}
@@ -81,6 +82,7 @@ def devices():
 def clientlist():
     cl = {}
     for mac, name, vendor, wl, ip, _ in devices():
+        wl = BAND.get(mac, wl)
         cl[mac] = {
             "type": "0", "defaultType": "0", "name": name, "nickName": "", "ip": ip if isinstance(ip, str) else f"192.168.50.{ip}",
             "mac": mac, "from": "networkmapd", "macRepeat": "0", "isGateway": "0", "isWebServer": "0",

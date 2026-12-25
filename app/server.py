@@ -19,6 +19,7 @@ from urllib.parse import quote, urlsplit
 import segno
 from aiohttp import web
 
+from . import fixes
 from .asus import RouterError, fmt_fp
 from .belongings import CURRENCIES, MAX_FILE
 from .classify import GROUPS, GROUP_IDS
@@ -96,7 +97,10 @@ def device_json(i: Inventory, d: dict, full: bool = False) -> dict:
     r = (d.get("signals") or {}).get("router") or {}
     out.update(rssi=r.get("rssi"), link_tx=r.get("link_tx"), link_rx=r.get("link_rx"),
                guest=bool(r.get("guest")), seen=d.get("seen") or {})
+    now = time.time()
+    out["fix"] = fixes.brief(d, now)
     if full:
+        out["wifi"] = fixes.full(i, d, now)
         out["signals"] = d.get("signals") or {}
         out["ips"] = i.store.ip_history(i.macs_of(d))
         out["events"] = i.store.events(30, i.macs_of(d))
@@ -305,6 +309,28 @@ async def h_check(request: web.Request):
     if mac and mac not in i.devices:
         return web.json_response({"error": "Unknown device"}, status=404)
     return web.json_response({**await request.app["doctor"].check(mac), "here": here})
+
+
+async def h_fix(request: web.Request):
+    """start: the person has done this fix, so measure it. cancel: stop measuring. seen: the result has been read."""
+    i = inv(request)
+    d = i.devices.get(request.match_info["mac"].upper())
+    if not d:
+        raise web.HTTPNotFound()
+    body = await _body(request)
+    try:
+        if body.get("action") == "start":
+            fixes.start(i, d, str(body.get("kind") or ""), time.time())
+        elif body.get("action") == "cancel":
+            fixes.cancel(i, d)
+        elif body.get("action") == "seen":
+            fixes.seen(i, d)
+        else:
+            raise ValueError("Unknown action")
+    except ValueError as e:
+        return web.json_response({"error": str(e)}, status=400)
+    i.notify()
+    return web.json_response(device_json(i, d, full=True))
 
 
 async def h_forget(request: web.Request):
@@ -544,6 +570,7 @@ def make_app() -> web.Application:
     r.add_get("/api/device/{mac}/wifi", h_device_wifi)
     r.add_get("/api/wifi", h_wifi)
     r.add_post("/api/check", h_check)
+    r.add_post("/api/device/{mac}/fix", h_fix)
     r.add_post("/api/settings", h_settings)
     r.add_post("/api/device/{mac}/wake", h_wake)
     r.add_post("/api/device/{mac}", h_update)

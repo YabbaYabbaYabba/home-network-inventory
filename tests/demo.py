@@ -2,7 +2,9 @@
 
 Starts the fake router and the app together, on this computer only, with names, rooms, receipts and Wi-Fi
 history filled in. To see what "What's wrong?" says about a fault, open http://127.0.0.1:8099/demo/<fault>:
-fine, line, drops, provider, full, slow, names, router, powerline, asleep or unwatched. Everything is kept in a temporary folder and starts afresh each time. Works on Windows too.
+fine, line, drops, provider, full, slow, names, router, powerline, asleep or unwatched.
+To see how a Wi-Fi fix turns out, start one on a weak device (the soundbar), then open /demo/early, /demo/helped, /demo/nohelp or
+/demo/undone. Everything is kept in a temporary folder and starts afresh each time. Works on Windows too.
 """
 
 import asyncio
@@ -32,6 +34,7 @@ import fake_asus  # noqa: E402
 from app import doctor, server  # noqa: E402
 
 P = fake_asus.P
+fake_asus.WEAK[P + "42"] = -82  # a weak device on 5 GHz
 # mac: name, group, owner, room
 HOME = {
     P + "10": ("Family NAS", "servers", None, "Office"),
@@ -91,12 +94,36 @@ def monitor() -> dict:
             "counts": {"h24": 6 if fault == "drops" else 0}}
 
 
+FIXES = ("early", "helped", "nohelp", "undone")
+
+
+async def fix_outcome(inv, what: str) -> None:
+    """Move every fix being tried on in time, as if the readings since then had said this."""
+    for d in inv.devices.values():
+        f = d.get("fix")
+        if not f:
+            continue
+        good, moved = what in ("early", "helped"), what != "undone"
+        v = -58 if good else round(f["before"]["avg"])
+        n = 20 if what == "early" else 300
+        fake_asus.WEAK[d["mac"]] = v
+        if f["kind"] == "band" and moved:
+            fake_asus.BAND[d["mac"]] = "1"
+        f.update(at=time.time() - (1200 if what == "early" else 90000), off=0 if moved else n)
+        if moved:
+            f.update(n=n, total=v * n, weak=n * (v <= -75))
+    await inv.router_clients()
+
+
 @web.middleware
 async def demo_pages(request, handler):
     global fault
     what = request.path.removeprefix("/demo/")
     if what == "monitor/api/status":
         return web.json_response(monitor())
+    if request.path.startswith("/demo/") and what in FIXES:
+        await fix_outcome(request.app["inv"], what)
+        raise web.HTTPFound("/")
     if request.path.startswith("/demo/") and what in FAULTS:
         fault = what
         inv = request.app["inv"]

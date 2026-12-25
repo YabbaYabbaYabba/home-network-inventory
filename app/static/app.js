@@ -34,12 +34,10 @@ const ICONS = {
 const svgIcon = (k, color) => `<svg viewBox="0 0 24 24" stroke="${esc(color || "currentColor")}"><path d="${ICONS[k] || ICONS.question}"/></svg>`;
 
 const S = {
-  state: null, version: null, live: null, view: "home", sel: null,
-  devFilter: "online", evFilter: "important", hidden: new Set(),
-  groupBy: "type", sort: { k: "name", dir: 1 }, drafts: {},
-  act: { q: "", mac: "", extra: [], more: null, token: 0 }, openRuns: new Set(),
-  showOffline: false, labels: true, ips: true, traffic: true, hover: null, folds: [], wifi: null,
-  itemFilter: "all", itemSort: { k: "name", dir: 1 }, print: null,
+  state: null, version: null, live: null, view: "home", from: "home", sel: null, edit: false, full: null, failed: new Set(), folds: {},
+  filter: "all", groupBy: "type", layoutAs: "list", only: null, sort: { k: "name", dir: 1 }, allTodo: false, print: null,
+  evFilter: "important", act: { q: "", mac: "", extra: [], more: null, token: 0 }, openRuns: new Set(), drafts: {},
+  hidden: new Set(), showOffline: false, labels: true, ips: false, traffic: true, hover: null, wifi: null,
 };
 const byMac = () => Object.fromEntries((S.state?.devices || []).map((d) => [d.mac, d]));
 const groupInfo = (id) => (S.state?.groups || []).find((g) => g.id === id) || { id, label: id, color: "#94a3b8", icon: "question" };
@@ -118,12 +116,12 @@ async function loadState(force) {
     }
     render();
   } catch (e) {
-    setPill("bad", "App offline");
+    $("#banners").innerHTML = `<div class="banner">Can't reach the app on the NAS. Trying again…</div>`;
   }
 }
 
 async function loadLive() {
-  if (!["home", "map", "devices"].includes(S.view) || document.hidden) return;
+  if (!LIVE.includes(S.view) || document.hidden) return;
   try {
     S.live = await api("/api/live");
     recordHistory(S.live.ifaces);
@@ -132,40 +130,17 @@ async function loadLive() {
 }
 
 // ------------------------------------------------------------------ top-level render
-function setPill(cls, text) {
-  $("#pill").className = `pill ${cls}`;
-  $("#pill-text").textContent = text;
-}
-
 function render() {
-  const st = S.state;
-  if (!st) return;
-  const devs = active();
-  const on = devs.filter((d) => d.online).length;
-  const r = st.router;
-  $("#sub").textContent = `${r.model ? "ASUS " + r.model : "ASUS router"} · ${on} online · ${devs.length} known`;
-  if (r.paused) setPill("warn", "Paused");
-  else if (r.ok) setPill("ok", "Live");
-  else if (r.ok === false) setPill("bad", "Router error");
-  else setPill("", "Connecting");
-  const unrev = devs.filter((d) => !d.approved).length;
-  $("#review-badge").hidden = !unrev;
-  $("#review-badge").textContent = unrev;
+  if (!S.state) return;
   renderBanners();
   renderChoices();
-  if (S.view === "home") renderHome();
-  if (S.view === "map") renderMap();
-  if (S.view === "devices") renderDevices();
-  if (S.view === "items") renderItems();
-  if (S.view === "review") renderReview();
-  if (S.view === "activity") {
+  ({ home: renderHome, things: renderThings, map: renderMap, tidy: renderReview, settings: renderRouter, labels: renderLabels, activity: () => {
     renderEvents();
     // keep a search current too, unless older pages have been opened
     if (filtered() && !S.act.paged && S.act.version !== S.version) fetchEvents().then(renderEvents, () => {});
-  }
-  if (S.view === "router") renderRouter();
+  } })[S.view]();
   if (S.sel && !$("#sheet").hidden) refreshSheetHeader();
-  $("#footer").innerHTML = `Updated ${esc(when(st.now))}`;
+  $("#footer").textContent = `Updated ${when(S.state.now)}`;
 }
 
 function renderBanners() {
@@ -182,7 +157,7 @@ function renderBanners() {
     out.push(`<div class="banner">${esc(r.error)}${retry} <button class="btn small" data-act="resume">Retry now</button></div>`);
   }
   if (sc.error) out.push(`<div class="banner warn">${esc(sc.error)}</div>`);
-  if (!st.baseline) out.push(`<div class="banner info">Building the first inventory. Every device found now goes to <b>Review</b>. Alerts start after this first pass.</div>`);
+  if (!st.baseline) out.push(`<div class="banner info">Building the first inventory. You can start naming devices already.</div>`);
   $("#banners").innerHTML = out.join("");
 }
 
@@ -205,107 +180,122 @@ document.addEventListener("click", async (e) => {
     if (act === "same") await api(`/api/device/${b.dataset.mac}/merge`, { into: b.dataset.into });
     if (act === "retire") await api(`/api/device/${b.dataset.mac}`, { retired: true });
     if (act === "older") await loadOlder();
-    if (act === "approve-all" && confirm("Approve every device in the review list?")) await api("/api/approve-all", {});
+    if (act === "approve-all" && confirm("Do you recognise every new device in this list?")) await api("/api/approve-all", {});
   } catch (err) { alert(err.message); }
   b.disabled = false;
   await loadState(true);
 });
 
-// ------------------------------------------------------------------ tabs
+// ------------------------------------------------------------------ views
+// Home, Things and Map are the tabs. The others open from one of them and have a Back button.
+const TITLES = { home: "Home", things: "Things", map: "Map", tidy: "To sort out", activity: "Activity", settings: "Settings", labels: "Print labels" };
+const TABS = ["home", "things", "map"];
+const LIVE = ["things", "map"]; // views that show traffic
+
 function showView(v) {
+  if (!TABS.includes(v) && TABS.includes(S.view)) S.from = S.view;
   S.view = v;
-  $$("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.view === v));
+  const tab = TABS.includes(v) ? v : S.from;
+  $$("#tabs button").forEach((b) => { b.classList.toggle("on", b.dataset.view === tab); b.dataset.view === v ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current"); });
   $$(".view").forEach((el) => (el.hidden = el.id !== `view-${v}`));
+  $("#title").textContent = TITLES[v];
+  $("#back").hidden = TABS.includes(v);
+  $("#gear").hidden = v === "settings";
   // a reload stays where you were, a new visit starts on Home
   try { sessionStorage.setItem("view", v); } catch (e) { /* private mode */ }
   if (v === "map") S.fitNext = true;
   render();
-  if (["home", "map", "devices"].includes(v)) loadLive();
+  if (LIVE.includes(v)) loadLive();
 }
 function goTo(v) { showView(v); scrollTo(0, 0); }
-$("#tabs").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) goTo(b.dataset.view); });
+$("#tabs").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  if (b.dataset.view === "things") showOnly(null);
+  goTo(b.dataset.view);
+});
+$("#back").onclick = () => goTo(S.from || "home");
 
-// ------------------------------------------------------------------ HOME
-const names = (l, n = 3) => l.slice(0, n).map((d) => d.name).join(", ") + (l.length > n ? ` and ${l.length - n} more` : "");
-
-function attention() {
-  const all = active(), out = [];
-  const fresh = all.filter((d) => !d.approved).sort((a, b) => b.first_seen - a.first_seen);
-  const weak = all.filter(isWeak).sort((a, b) => a.rssi - b.rssi);
-  const odd = all.filter((d) => d.indirect && d.online);
-  const gone = all.filter((d) => d.approved && isGone(d));
-  const poor = all.filter((d) => d.approved && d.poor_name && !isGone(d));
-  for (const d of all.filter((d) => d.down && d.watch)) out.push({ icon: iconFor(d), c: "bad", t: `${d.name} is offline`, s: `Last seen ${ago(d.last_seen)}`, go: `data-open="${d.mac}"` });
-  if (fresh.length) out.push({ icon: "question", c: "warn", t: `${plural(fresh.length, "device")} to review`, s: names(fresh), go: 'data-go="review"' });
-  for (const d of weak.slice(0, 3)) out.push({ icon: "wifi", c: d.rssi <= VERY_WEAK ? "bad" : "warn", t: `${d.name} has a ${d.rssi <= VERY_WEAK ? "very weak" : "weak"} signal`,
-    s: [`${d.rssi} dBm`, connLabel(d.conn), d.room].filter(Boolean).join(" · "), go: `data-open="${d.mac}"` });
-  if (weak.length > 3) out.push({ icon: "wifi", c: "warn", t: `${weak.length - 3} more with a weak signal`, s: names(weak.slice(3)), go: 'data-go="devices" data-filter="wifi"' });
-  if (odd.length === 1) out.push({ icon: "wired", c: "info", t: `${odd[0].name} is probably behind an extender`, s: "Choose which one it connects through", go: `data-open="${odd[0].mac}"` });
-  else if (odd.length) out.push({ icon: "wired", c: "info", t: `${odd.length} devices are probably behind an extender`, s: names(odd), go: 'data-go="devices" data-filter="online"' });
-  for (const t of things()) {
-    const w = warranty(t.own);
-    if (w && w.n >= 0 && w.n <= 30) out.push({ icon: "box", c: "info", t: `Warranty for ${t.name} ${w.n ? `ends in ${plural(w.n, "day")}` : "ends today"}`, s: "Worth a check before it runs out", go: `data-open="${t.ref}"` });
-  }
-  if (gone.length) out.push({ icon: "question", c: "info", t: `${plural(gone.length, "device")} not seen for two weeks`, s: names(gone), go: 'data-go="review" data-to="#gone-card"' });
-  if (poor.length) out.push({ icon: "bulb", c: "info", t: `${plural(poor.length, "device")} could use a better name`, s: names(poor), go: 'data-go="review" data-to="#names-card"' });
-  return { list: out, fresh, weak };
-}
-
-function renderHome() {
-  const st = S.state, all = active(), on = all.filter((d) => d.online), r = st.router;
-  const { list, fresh, weak } = attention();
-  const down = all.filter((d) => d.down && d.watch);
-  const [cls, title] = r.ok === false && !r.paused ? ["bad", "Can't read the router"]
-    : down.length ? ["bad", down.length === 1 ? `${down[0].name} is offline` : `${down.length} watched devices are offline`]
-    : r.paused ? ["warn", "Router reading is paused"]
-    : st.scan.error ? ["warn", "The network scan has a problem"]
-    : fresh.length ? ["warn", `${plural(fresh.length, "device")} to review`] : ["ok", "All good"];
-  const sub = [`${on.length} online`, fresh.length && !title.endsWith("to review") ? `${fresh.length} to review` : "", weak.length ? plural(weak.length, "weak signal") : ""];
-  $("#hero").className = `hero ${cls}`;
-  $("#hero").innerHTML = `<span class="hero-ic"><svg viewBox="0 0 24 24"><path d="${cls === "ok" ? "M5 12.5l4.5 4.5L19 7.5" : "M12 6v7M12 17.5h.01"}"/></svg></span>
-    <div><h2>${esc(title)}</h2><div class="hint">${esc(sub.filter(Boolean).join(" · "))}</div></div>`;
-  const tile = (label, v, note, go, c = "") => `<button class="tile ${c}" ${go}><span class="label">${esc(label)}</span><b>${v}</b><span class="hint">${esc(note)}</span></button>`;
-  const today = st.events.important.filter((e) => e.kind === "new" && Date.now() / 1000 - e.ts < 7 * 86400).length;
-  $("#tiles").innerHTML = `<button class="tile" id="net-tile" data-go="map"></button>`
-    + tile("Online", on.length, `of ${all.length} known`, 'data-go="devices" data-filter="online"')
-    + tile("To review", fresh.length, `${today} new this week`, 'data-go="review"', fresh.length ? "warn" : "")
-    + tile("Weak Wi-Fi", weak.length, weak.length ? `worst ${weak[0].rssi} dBm` : "every signal is fine", 'data-go="devices" data-filter="wifi"', weak.length ? "warn" : "");
-  renderNetTile();
-  $("#attention").innerHTML = `<h2>Needs attention</h2>` + (list.map((i) => `<button class="line" ${i.go}><span class="ico ${i.c}">${svgIcon(i.icon)}</span>
-    <span class="main"><b>${esc(i.t)}</b><span class="hint">${esc(i.s)}</span></span><span class="chev">›</span></button>`).join("")
-    || `<div class="empty">Nothing needs your attention.</div>`);
-  const types = st.groups.map((g) => ({ g, all: all.filter((d) => d.group === g.id) })).filter((x) => x.all.length);
-  $("#home-types").innerHTML = `<h2>What's online</h2>` + types.map(({ g, all: l }) => {
-    const n = l.filter((d) => d.online).length;
-    return `<button class="line slim" data-go="devices" data-filter="all" data-type="${g.id}"><span class="ico" data-c="${g.color}">${svgIcon(g.icon, g.color)}</span>
-      <span class="main"><b>${esc(g.label)}</b></span><span class="num"><b>${n}</b> of ${l.length}</span></button>`;
-  }).join("");
-  paintVars($("#home-types"));
-  const recent = st.events.important.slice(0, 6);
-  $("#home-recent").innerHTML = `<div class="row between"><h2>Recent activity</h2><button class="btn small" data-go="activity">See all</button></div>`
-    + (recent.map((e) => evRow(e, when(e.ts))).join("") || `<div class="empty">Nothing yet.</div>`);
-}
-
-function renderNetTile() {
-  const el = $("#net-tile"), w = S.live?.ifaces?.wan;
-  if (!el) return;
-  el.innerHTML = `<span class="label">Internet now</span><b><i class="arrow-d">↓</i> ${fmtRate(w?.down)} <small>Mbps</small></b>
-    <span class="hint"><i class="arrow-u">↑</i> ${fmtRate(w?.up)} Mbps</span>${spark("wan")}`;
-}
-
-// links between views: data-go = view, data-filter / data-type = what to show there, data-to = where to scroll
+// links between views: data-go = view, data-filter = what to show there, data-room / data-type = only that one, data-to = where to scroll
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-go]");
   if (!b) return;
-  const { go, filter, type, to, device } = b.dataset;
-  if (filter) {
-    S.devFilter = filter;
-    $("#search").value = type ? groupInfo(type).label : "";
+  const { go, filter, room, type, to, device } = b.dataset;
+  if (go === "things") {
+    showOnly(room != null ? { k: "room", v: room, label: room || "No room yet" } : type ? { k: "type", v: type, label: groupInfo(type).label } : null);
+    S.filter = filter || "all";
+    $("#search").value = "";
   }
-  if (device) { closeSheet(); setActivityFilter({ mac: device, q: "" }); }
+  if (go === "activity") setActivityFilter({ mac: device || "", q: "" });
+  if (device) closeSheet();
   goTo(go);
   if (to) $(to).scrollIntoView({ behavior: "smooth" });
 });
+
+// ------------------------------------------------------------------ HOME
+const names = (l, n = 3) => {
+  const a = l.slice(0, n).map((d) => d.name), more = l.length - a.length;
+  if (more) return `${a.join(", ")} and ${more} more`;
+  return a.length > 1 ? `${a.slice(0, -1).join(", ")} and ${a[a.length - 1]}` : a.join("");
+};
+const isPoor = (d) => d.approved && d.poor_name && !isGone(d);
+
+// What is worth doing something about, most important first. c: bad, warn or info (it can wait).
+function todo() {
+  const all = active(), out = [];
+  for (const d of all.filter((d) => d.down && d.watch)) out.push({ icon: iconFor(d), c: "bad", t: `${d.name} is offline`, s: `Last seen ${ago(d.last_seen)}`, go: `data-open="${d.mac}"` });
+  const fresh = all.filter((d) => !d.approved).sort((a, b) => b.first_seen - a.first_seen);
+  if (fresh.length === 1) out.push({ icon: "question", c: "warn", t: `Do you know “${fresh[0].name}”?`, s: `New on your network, ${when(fresh[0].first_seen)}`, go: `data-open="${fresh[0].mac}"` });
+  else if (fresh.length) out.push({ icon: "question", c: "warn", t: `${fresh.length} new devices`, s: names(fresh), go: 'data-go="tidy"' });
+  // weak Wi-Fi is about a place more than a device, so a room gets one line
+  const spots = new Map();
+  for (const d of all.filter(isWeak).sort((a, b) => a.rssi - b.rssi)) spots.set(d.room || d.mac, [...(spots.get(d.room || d.mac) || []), d]);
+  for (const l of spots.values()) {
+    out.push(l.length > 1 ? { icon: "wifi", c: "warn", t: `Weak Wi-Fi: ${l[0].room}`, s: `Affects ${names(l)}`, go: `data-go="things" data-filter="weak" data-room="${esc(l[0].room)}"` }
+      : { icon: "wifi", c: "warn", t: `${l[0].name} has weak Wi-Fi`, s: l[0].room || connLabel(l[0].conn), go: `data-open="${l[0].mac}"` });
+  }
+  for (const t of owned()) {
+    const w = warranty(t.own);
+    if (w && w.n >= 0 && w.n <= 30) out.push({ icon: "box", c: "info", t: `${t.name}: warranty ends ${w.n ? `in ${plural(w.n, "day")}` : "today"}`, s: "Worth a check before it runs out", go: `data-open="${t.ref}"` });
+  }
+  const odd = all.filter(isOdd);
+  if (odd.length === 1) out.push({ icon: "wired", c: "info", t: `How does ${odd[0].name} connect?`, s: "It is probably on an extender or powerline adapter", go: `data-open="${odd[0].mac}" data-edit="1"` });
+  else if (odd.length) out.push({ icon: "wired", c: "info", t: `${odd.length} devices are probably on an extender`, s: names(odd), go: 'data-go="things" data-filter="odd"' });
+  const poor = all.filter(isPoor), gone = all.filter((d) => d.approved && isGone(d));
+  if (poor.length + gone.length) out.push({ icon: "bulb", c: "info", t: `${plural(poor.length + gone.length, "device")} to tidy up`, s: [poor.length && `${poor.length} to name`, gone.length && `${gone.length} not seen for two weeks`].filter(Boolean).join(", "), go: `data-go="tidy" data-to="${poor.length ? "#names-card" : "#gone-card"}"` });
+  return out;
+}
+
+const SHOWN = 3;
+function renderHome() {
+  const st = S.state, all = active(), r = st.router, list = todo(), on = all.filter((d) => d.online).length;
+  const down = all.filter((d) => d.down && d.watch), urgent = list.filter((i) => i.c !== "info");
+  const [cls, title] = r.ok === false && !r.paused ? ["bad", "Can't reach the router"]
+    : down.length ? ["bad", down.length === 1 ? `${down[0].name} is offline` : `${down.length} important devices are offline`]
+    : r.paused ? ["warn", "Paused for now"]
+    : r.ok == null ? ["", "Connecting…"]
+    : st.scan.error ? ["warn", "Some devices may be missing"]
+    : urgent.length ? ["warn", list.length === 1 ? "One thing to look at" : "A few things to look at"] : ["ok", "Everything looks fine"];
+  $("#hero").className = `hero ${cls}`;
+  $("#hero").innerHTML = `<h2>${esc(title)}</h2><div class="hint"><i></i>${esc(plural(on, "device"))} online</div>`;
+  const shown = S.allTodo ? list : list.slice(0, SHOWN), rest = list.length - shown.length;
+  $("#actions").hidden = !list.length;
+  $("#actions").innerHTML = shown.map((i) => `<button class="line" ${i.go}><span class="ico ${i.c}">${svgIcon(i.icon)}</span>
+    <span class="main"><b>${esc(i.t)}</b><span class="hint">${esc(i.s)}</span></span><span class="chev">›</span></button>`).join("")
+    + (rest ? `<button class="line more" id="todo-more">Show ${rest} more</button>` : "");
+  // rooms once there are any, kinds of device until then
+  const mine = allThings().filter((t) => !t.retired), rooms = used("room");
+  const line = (label, l, go) => {
+    const weak = l.some((t) => t.dev && isWeak(t.dev));
+    return `<button class="line" data-go="things" ${go}><span class="main">${esc(label)}</span><span class="num">${weak ? '<span class="warn">Weak Wi-Fi</span>' : plural(l.length, "thing")}</span><span class="chev">›</span></button>`;
+  };
+  $("#rooms-h").textContent = rooms.length ? "Rooms" : "What you have";
+  const none = mine.filter((t) => !t.room);
+  $("#rooms").innerHTML = rooms.length
+    ? rooms.map((v) => [v, mine.filter((t) => t.room === v)]).filter(([, l]) => l.length).map(([v, l]) => line(v, l, `data-room="${esc(v)}"`)).join("") + (none.length ? `<button class="line quiet" data-go="things" data-room=""><span class="main">No room yet</span><span class="num">${plural(none.length, "thing")}</span><span class="chev">›</span></button>` : "")
+    : st.groups.map((g) => [g, mine.filter((t) => t.dev && t.dev.group === g.id)]).filter(([, l]) => l.length).map(([g, l]) => line(g.label, l, `data-type="${g.id}"`)).join("");
+}
+$("#actions").addEventListener("click", (e) => { if (e.target.closest("#todo-more")) { S.allTodo = true; renderHome(); } });
 
 // ------------------------------------------------------------------ MAP
 const HUB_ORDER = ["wired", "2.4 GHz", "5 GHz", "5 GHz-2", "6 GHz", "6 GHz-2"];
@@ -315,12 +305,11 @@ let mapKey = "";
 // What the map shows. Kept in this browser only.
 const MAP_PREFS = ["labels", "ips", "traffic", "showOffline"];
 try {
-  const p = JSON.parse(localStorage.getItem("mapPrefs") || "{}");
-  if (matchMedia("(max-width: 640px)").matches) S.ips = false; // small map: names first, addresses on request
+  const p = JSON.parse(localStorage.getItem("mapShow") || "{}");
   for (const k of MAP_PREFS) if (typeof p[k] === "boolean") S[k] = p[k];
 } catch (e) { /* private mode */ }
 function saveMapPrefs() {
-  try { localStorage.setItem("mapPrefs", JSON.stringify(Object.fromEntries(MAP_PREFS.map((k) => [k, S[k]])))); } catch (e) { /* ignore */ }
+  try { localStorage.setItem("mapShow", JSON.stringify(Object.fromEntries(MAP_PREFS.map((k) => [k, S[k]])))); } catch (e) { /* ignore */ }
 }
 
 // Each kind of link has its own colour (see .b-* in style.css).
@@ -333,7 +322,6 @@ const BANDS = [
   { cls: "b-via", label: "Extender / powerline", test: (k) => k.startsWith("via:") },
 ];
 const bandOf = (k) => BANDS.find((b) => b.test(k || "")) || { cls: "b-other", label: "Other" };
-const SPARK = { wan: "#38bdf8", wired: "#94a3b8", "2.4 GHz": "#fbbf24", "5 GHz": "#a78bfa", "5 GHz-2": "#a78bfa", "6 GHz": "#f472b6", "6 GHz-2": "#f472b6" };
 
 function hubOf(d, macs) {
   if (d.via && macs[d.via]) return `via:${d.via}`;
@@ -471,7 +459,6 @@ function renderMap() {
   // device nodes
   for (const h of L.hubs) {
     for (const d of h.items) {
-      const g = groupInfo(d.group);
       const ang = Math.atan2(d._y, d._x);
       const below = Math.sin(ang) > -0.35;
       const lines = [];
@@ -480,9 +467,9 @@ function renderMap() {
       if (!d.online) lines.push({ text: d.last_seen ? `offline · ${ago(d.last_seen)}` : "offline", cls: "sm" });
       else if (S.traffic) lines.push({ text: "", cls: "sm", attrs: `data-rate="${d.mac}"` });
       parts.push(`<g class="node ${d.online ? "" : "offline"} ${S.sel === d.mac ? "sel" : ""}" data-mac="${d.mac}" data-hub="${esc(h.key)}" data-dev="${d.mac}">
-        <circle class="bg" cx="${d._x.toFixed(1)}" cy="${d._y.toFixed(1)}" r="19" fill="${g.color}24" stroke="${g.color}"/>
-        ${iconPath(iconFor(d), d._x, d._y, 0.85, "", g.color)}
-        ${d.approved ? "" : `<circle class="unrev" cx="${(d._x + 14).toFixed(1)}" cy="${(d._y - 14).toFixed(1)}" r="4.5"><title>Needs review</title></circle>`}
+        <circle class="bg" cx="${d._x.toFixed(1)}" cy="${d._y.toFixed(1)}" r="19" />
+        ${iconPath(iconFor(d), d._x, d._y, 0.85)}
+        ${d.approved ? "" : `<circle class="unrev" cx="${(d._x + 14).toFixed(1)}" cy="${(d._y - 14).toFixed(1)}" r="4.5"><title>New</title></circle>`}
         ${label(d._x, below ? d._y + 37 : d._y - 31, below, lines)}
       </g>`);
     }
@@ -575,27 +562,31 @@ function renderMapKey(L) {
   const st = S.state;
   const items = BANDS.filter((b) => seen.has(b.cls)).map((b) =>
     `<span class="k"><svg viewBox="0 0 22 8"><line class="link ${b.cls} ${["b-wired", "b-mesh", "b-via"].includes(b.cls) ? "" : "wifi"}" x1="1" y1="4" x2="21" y2="4" stroke-width="2"/></svg>${esc(b.label)}</span>`);
-  if (st.devices.some((d) => d.other_net && d.online && !d.retired)) items.push(`<span class="k"><b class="other-k">IP</b>Other network (guest or IoT)</span>`);
-  if (active().some((d) => !d.approved)) items.push(`<span class="k"><i class="unrev-k"></i>Needs review</span>`);
+  if (S.ips && st.devices.some((d) => d.other_net && d.online && !d.retired)) items.push(`<span class="k"><b class="other-k">IP</b>Other network (guest or IoT)</span>`);
+  if (active().some((d) => !d.approved)) items.push(`<span class="k"><i class="unrev-k"></i>New</span>`);
   if (S.showOffline && active().some((d) => !d.online)) items.push(`<span class="k"><i class="off-k"></i>Offline</span>`);
   items.push(`<span class="k hint-k">Point at a device to trace its path</span>`);
   $("#map-key").innerHTML = items.join("");
 }
 
 function renderLegend() {
-  const st = S.state;
   const counts = {};
   for (const d of active()) if (S.showOffline || d.online) counts[d.group] = (counts[d.group] || 0) + 1;
-  $("#map-legend").innerHTML = st.groups.filter((g) => counts[g.id]).map((g) =>
-    `<span class="chip ${S.hidden.has(g.id) ? "off" : ""}" data-g="${g.id}"><i data-c="${g.color}"></i>${esc(g.label)} ${counts[g.id]}</span>`).join("");
-  $$("#map-legend .chip i").forEach((i) => (i.style.background = i.dataset.c));
+  $("#map-legend").innerHTML = S.state.groups.filter((g) => counts[g.id]).map((g) =>
+    `<button class="tg ${S.hidden.has(g.id) ? "" : "on"}" data-g="${g.id}" aria-pressed="${!S.hidden.has(g.id)}">${esc(g.label)}</button>`).join("");
 }
 $("#map-legend").addEventListener("click", (e) => {
-  const c = e.target.closest(".chip");
-  if (!c) return;
-  S.hidden.has(c.dataset.g) ? S.hidden.delete(c.dataset.g) : S.hidden.add(c.dataset.g);
+  const g = e.target.closest("[data-g]")?.dataset.g;
+  if (!g) return;
+  S.hidden.has(g) ? S.hidden.delete(g) : S.hidden.add(g);
   renderMap();
+  $(`#map-legend [data-g="${g}"]`)?.focus();
 });
+$("#map-opt").onclick = (e) => {
+  const box = $("#map-options");
+  box.hidden = !box.hidden;
+  e.currentTarget.setAttribute("aria-expanded", !box.hidden);
+};
 
 function styleFlow(el, bps, maxW) {
   if (!el) return;
@@ -606,7 +597,7 @@ function styleFlow(el, bps, maxW) {
   el.style.animationDuration = Math.max(0.3, 2.4 - Math.log10(1 + m) * 0.85).toFixed(2) + "s";
 }
 
-// last ~2 minutes of each interface, for the small graphs in the live strip
+// last ~2 minutes of each interface, for the small graph above the map
 const HIST_LEN = 40;
 const HIST = {};
 function recordHistory(ifs) {
@@ -621,8 +612,7 @@ function recordHistory(ifs) {
 function applyLive() {
   const lv = S.live;
   if (!lv) return;
-  if (S.view === "home") return renderNetTile();
-  if (S.view === "devices") return applyRates();
+  if (S.view === "things") return applyRates();
   if (S.view !== "map" || !S.layout) return;
   const ifs = lv.ifaces || {}, dv = lv.devices || {};
   const wan = ifs.wan;
@@ -650,7 +640,7 @@ function applyLive() {
     if (t) t.textContent = r && mbps(r.down + r.up) >= 0.05 ? `${fmtRate(r.down + r.up)} Mbps` : "";
   }
   sizeLabels();
-  renderLiveStrip();
+  renderNet();
 }
 
 function spark(k) {
@@ -661,25 +651,15 @@ function spark(k) {
   const xs = h.map((v, i) => 100 - ((h.length - 1 - i) / (HIST_LEN - 1)) * 100);
   const pts = h.map((v, i) => `${xs[i].toFixed(1)},${(20 - (v / max) * 18).toFixed(1)}`);
   const x0 = xs[0].toFixed(1), xe = "100";
-  const c = SPARK[k] || "#94a3b8";
+  const c = "var(--accent)";
   return `<svg class="spark" viewBox="0 0 100 22" preserveAspectRatio="none">
     <polygon points="${x0},22 ${pts.join(" ")} ${xe},22" fill="${c}" fill-opacity=".14"/>
     <polyline points="${pts.join(" ")}" fill="none" stroke="${c}" stroke-width="1.6" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg>`;
 }
 
-function renderLiveStrip() {
-  const ifs = S.live?.ifaces || {};
-  const cells = [];
-  const cell = (key, label, r) => `<div class="live"><div class="label">${esc(label)}</div>
-    <div class="v"><span class="arrow-d">↓</span> ${fmtRate(r?.down)}<small>Mbps</small></div>
-    <div class="u"><span class="arrow-u">↑</span> ${fmtRate(r?.up)} Mbps</div>${spark(key)}</div>`;
-  cells.push(cell("wan", "Internet", ifs.wan));
-  for (const k of HUB_ORDER) if (ifs[k]) cells.push(cell(k, k === "wired" ? "Wired LAN" : `${k} Wi-Fi`, ifs[k]));
-  if (!Object.keys(ifs).length) {
-    $("#live-strip").innerHTML = `<div class="live"><div class="label">Live traffic</div><div class="u">${S.state?.router?.ok === false ? "Waiting for the router…" : "Measuring…"}</div></div>`;
-    return;
-  }
-  $("#live-strip").innerHTML = cells.join("");
+function renderNet() {
+  const w = S.live?.ifaces?.wan;
+  $("#net").innerHTML = `<b>Internet</b> <span>↓ ${fmtRate(w?.down)}</span> <span>↑ ${fmtRate(w?.up)} Mbps</span>${spark("wan")}`;
 }
 
 // pan & zoom
@@ -747,140 +727,140 @@ $("#zoom-reset").onclick = () => { fit(S.layout?.box); setVB(); };
 })();
 window.addEventListener("resize", () => { if (S.view === "map" && S.layout) { fit(S.layout.box); setVB(); } });
 
-// ------------------------------------------------------------------ DEVICES
+// ------------------------------------------------------------------ THINGS
+// Everything in one list: devices on the network and items that aren't.
 const wide = matchMedia("(min-width: 900px)");
-wide.addEventListener("change", () => S.view === "devices" && renderDevices());
-const openLink = (d) => (d.page && d.online ? `<a class="open" href="${esc(d.page)}" target="_blank" rel="noopener noreferrer" title="Open its web page" aria-label="Open the web page of ${esc(d.name)}">${svgIcon("open")}</a>` : "");
-const tags = (d) => `${d.watch ? `<span class="bell" title="You get an alert if it goes offline">${svgIcon("bell")}<span class="sr">Alerts on</span></span>` : ""}${d.retired ? '<span class="tag">retired</span>' : d.approved ? "" : '<span class="tag warn">new</span>'}${netTag(d)}${d.random_mac ? '<span class="tag">private MAC</span>' : ""}`;
+wide.addEventListener("change", () => S.view === "things" && renderThings());
 
+function signalWord(v) {
+  return v > -60 ? "Strong signal" : v > WEAK ? "Good signal" : v > VERY_WEAK ? "Weak signal" : "Very weak signal";
+}
 function bars(d, text) {
   const v = signalOf(d);
   if (v === null) return "";
   const n = v > -55 ? 4 : v > -67 ? 3 : v > WEAK ? 2 : 1;
   const c = v <= VERY_WEAK ? "bad" : v <= WEAK ? "warn" : "";
   return `<span class="sig ${c}" title="${dbm(v)} dBm"><svg viewBox="0 0 18 14" aria-hidden="true">${[0, 1, 2, 3].map((i) =>
-    `<rect class="${i < n ? "on" : ""}" x="${i * 4.6}" y="${10 - i * 3}" width="3.4" height="${4 + i * 3}" rx="1"/>`).join("")}</svg>${text ? `${dbm(v)} dBm` : `<span class="sr">${dbm(v)} dBm</span>`}</span>`;
+    `<rect class="${i < n ? "on" : ""}" x="${i * 4.6}" y="${10 - i * 3}" width="3.4" height="${4 + i * 3}" rx="1"/>`).join("")}</svg>${text ? `${dbm(v)} dBm` : `<span class="sr">${signalWord(v)}</span>`}</span>`;
 }
-const status = (d) => `<span class="dot ${d.online ? "on" : ""}"></span> ${d.online ? "online" : esc(ago(d.last_seen))}`;
+const netTag = (d) => (d.other_net ? ` <span class="tag">${d.guest ? "guest network" : "other network"}</span>` : "");
+const isOdd = (d) => !d.retired && d.indirect && d.online;
 
-// one device on a narrow screen
-function devRow(d) {
-  const g = groupInfo(d.group);
-  const who = [d.owner, d.room].filter(Boolean).map(esc).join(", ");
-  const bits = [who ? `<b>${who}</b>` : esc(d.auto?.kind || g.label), d.ip && esc(d.ip), esc(linkLabel(d))].filter(Boolean).join(" · ");
-  return `<div class="dev" data-open="${d.mac}">
-    <span class="ico" data-c="${g.color}">${svgIcon(iconFor(d), g.color)}</span>
-    <div class="main"><button class="n">${esc(d.name)}</button>${tags(d)}<div class="d">${bits}</div></div>
-    <div class="r"><div>${status(d)}</div>${bars(d, true)}<div class="rate" data-lr="${d.mac}"></div></div></div>`;
-}
-
-// and on a wide one: a table that sorts by any column
-const ipNum = (ip) => (ip || "").split(".").reduce((n, p) => n * 256 + (+p || 0), 0) || Infinity;
-const COLS = [
-  { k: "name", label: "Name", v: (d) => (d.name || "").toLowerCase() },
-  { k: "owner", label: "Owner", v: (d) => (d.owner || "").toLowerCase() || "\uffff" },
-  { k: "room", label: "Room", v: (d) => (d.room || "").toLowerCase() || "\uffff" },
-  { k: "kind", label: "Type", v: (d) => (d.auto?.kind || groupInfo(d.group).label).toLowerCase() },
-  { k: "ip", label: "IP address", v: (d) => ipNum(d.ip) },
-  { k: "conn", label: "Connection", v: (d) => linkLabel(d).toLowerCase() },
-  { k: "signal", label: "Signal", v: (d) => signalOf(d) ?? 1 },
-  { k: "seen", label: "Last seen", v: (d) => (d.online ? -Infinity : -(d.last_seen || 0)) },
+const isOwned = (t) => !t.dev || hasOwn(t.own) || filesOf(t.ref).length > 0;
+// [key, label, test, about purchases, only offered when there are some]
+const FILTERS = [
+  ["all", "Everything", (t) => !t.retired],
+  ["online", "Online now", (t) => !t.retired && t.dev?.online],
+  ["weak", "Weak Wi-Fi", (t) => t.dev && isWeak(t.dev), false, true],
+  ["odd", "Probably on an extender", (t) => t.dev && isOdd(t.dev), false, true],
+  ["signal", "Wi-Fi signal", (t) => !t.retired && t.dev && signalOf(t.dev) !== null],
+  ["home", "Not on the network", (t) => !t.dev, true],
+  ["own", "Purchases", isOwned, true],
+  ["warranty", "Under warranty", (t) => warranty(t.own)?.n >= 0, true],
+  ["noreceipt", "No receipt", (t) => isOwned(t) && !filesOf(t.ref).length, true],
+  ["retired", "Retired", (t) => t.retired, false, true],
 ];
-function sorted(list) {
-  const { k, dir } = S.sort, v = COLS.find((c) => c.k === k).v;
-  return list.map((d) => [v(d), d]).sort(([a, x], [b, y]) =>
-    (a < b ? -dir : a > b ? dir : 0) || (x.name || "").localeCompare(y.name || "")).map(([, d]) => d);
+const haystack = (t) => [t.name, t.kind, t.owner, t.room, t.notes, ...Object.values(t.own).filter((v) => typeof v === "string"),
+  ...(t.dev ? [t.dev.ip, t.dev.mac, t.dev.active_mac, t.dev.vendor, t.dev.model, groupInfo(t.dev.group).label] : [])].join(" ").toLowerCase();
+const matches = (t, q) => q.toLowerCase().split(/\s+/).every((w) => haystack(t).includes(w));
+const onlyThis = (t) => !S.only || (S.only.k === "room" ? (t.room || "") === S.only.v : t.dev?.group === S.only.v);
+function showOnly(o) { S.only = o; }
+
+const status = (d) => (d.online ? '<span class="dot on"></span> Online' : esc(d.last_seen ? ago(d.last_seen) : "Offline"));
+const NONE = '<span class="none">–</span>';
+const nameCell = (t) => `<div class="cell"><span class="ico">${svgIcon(t.icon)}</span><button class="n">${esc(t.name)}</button>${t.dev && !t.dev.approved ? ' <span class="tag warn">new</span>' : ""}</div>`;
+// The table's columns. v = what to sort by (blanks go last), cell = what to show.
+const col = (k, label, v, cell) => ({ k, label, v, cell: cell || ((t) => esc(v(t)) || NONE) });
+const ipNum = (ip) => ip.split(".").reduce((n, p) => n * 256 + (+p || 0), 0);
+const NAME = col("name", "Name", (t) => t.name, nameCell), OWNER = col("owner", "Person", (t) => t.owner || ""), ROOM = col("room", "Room", (t) => t.room || "");
+const NET_COLS = [NAME, OWNER, ROOM, col("kind", "Type", (t) => t.kind),
+  col("ip", "IP address", (t) => (t.dev?.ip ? ipNum(t.dev.ip) : ""), (t) => (t.dev?.ip ? `<span class="mono">${esc(t.dev.ip)}</span>` : NONE)),
+  col("conn", "Connection", (t) => (t.dev ? linkLabel(t.dev) : "")),
+  col("signal", "Signal", (t) => (t.dev && signalOf(t.dev)) ?? "", (t) => (t.dev && bars(t.dev, true)) || NONE),
+  col("seen", "Last seen", (t) => (t.dev ? (t.dev.online ? 0 : Date.now() / 1000 - t.dev.last_seen) : ""), (t) => (t.dev ? `${status(t.dev)} <span class="rate" data-lr="${t.ref}"></span>` : NONE))];
+const OWN_COLS = [NAME, ROOM, OWNER, col("bought", "Bought", (t) => t.own.bought || "", (t) => esc(day(t.own.bought)) || NONE),
+  col("price", "Price", (t) => t.own.price ?? "", (t) => (t.own.price != null ? esc(money(t.own.price)) : NONE)),
+  col("warranty", "Warranty", (t) => t.own.warranty || "", (t) => warrantyTag(t.own) || NONE),
+  col("files", "Files", (t) => filesOf(t.ref).length || "")];
+
+function sorted(list, cols) {
+  const c = cols.find((x) => x.k === S.sort.k) || NAME, dir = c.k === S.sort.k ? S.sort.dir : 1;
+  return list.map((t) => [c.v(t), t]).sort(([a, x], [b, y]) => {
+    const n = a === b ? 0 : a === "" ? 1 : b === "" ? -1 : (typeof a === "string" ? a.localeCompare(b) : a - b) * dir;
+    return n || x.name.localeCompare(y.name);
+  }).map(([, t]) => t);
 }
-function devTable(sections) {
-  const head = COLS.map((c) => `<th scope="col" class="c-${c.k}" ${S.sort.k === c.k ? `aria-sort="${S.sort.dir > 0 ? "ascending" : "descending"}"` : ""}>
-    <button data-sort="${c.k}">${c.label}<i>${S.sort.k === c.k ? (S.sort.dir > 0 ? "▲" : "▼") : ""}</i></button></th>`).join("");
-  const none = '<span class="none">–</span>';
-  const row = (d) => {
-    const g = groupInfo(d.group);
-    return `<tr data-open="${d.mac}" class="${d.online ? "" : "off"}"><td><div class="cell"><span class="ico" data-c="${g.color}">${svgIcon(iconFor(d), g.color)}</span>
-      <div class="main"><button class="n">${esc(d.name)}</button>${tags(d)}${openLink(d)}</div></div></td>
-      <td>${esc(d.owner) || none}</td><td>${esc(d.room) || none}</td><td>${esc(d.auto?.kind || g.label)}</td><td class="mono">${esc(d.ip) || none}</td>
-      <td>${esc(linkLabel(d))}</td><td>${bars(d, true) || none}</td><td class="nowrap">${status(d)} <span class="rate" data-lr="${d.mac}"></span></td></tr>`;
-  };
+function table(sections, cols) {
+  const head = cols.map((c) => { const on = S.sort.k === c.k; return `<th scope="col" ${on ? `aria-sort="${S.sort.dir > 0 ? "ascending" : "descending"}"` : ""}><button data-sort="${c.k}">${c.label}<i>${on ? (S.sort.dir > 0 ? "▲" : "▼") : ""}</i></button></th>`; }).join("");
   return `<div class="card table-card"><table class="devs"><thead><tr>${head}</tr></thead>${sections.map((s) => `<tbody>
-    ${s.label ? `<tr class="sec"><th colspan="${COLS.length}" scope="rowgroup"><div class="group-h"><i data-c="${s.color}"></i><b>${esc(s.label)}</b><span>${s.list.length}</span></div></th></tr>` : ""}
-    ${sorted(s.list).map(row).join("")}</tbody>`).join("")}</table></div>`;
+    ${s.label ? `<tr class="sec"><th colspan="${cols.length}" scope="rowgroup">${esc(s.label)}</th></tr>` : ""}
+    ${sorted(s.list, cols).map((t) => `<tr data-open="${t.ref}" class="${t.dev && !t.dev.online ? "off" : ""}">${cols.map((c) => `<td>${c.cell(t)}</td>`).join("")}</tr>`).join("")}</tbody>`).join("")}</table></div>`;
 }
-$("#device-groups").addEventListener("click", (e) => {
-  const b = e.target.closest("[data-sort]");
-  if (!b) return;
-  const k = b.dataset.sort;
-  S.sort = { k, dir: S.sort.k === k ? -S.sort.dir : 1 };
-  renderDevices();
-  $(`[data-sort="${k}"]`).focus();
-});
+function thingRow(t, by, money_) {
+  const d = t.dev, sub = [by !== "room" && t.room, by !== "owner" && t.owner, (by !== "type" || !d) && t.kind].filter(Boolean);
+  const right = money_ ? `${t.own.price != null ? esc(money(t.own.price)) : ""} ${warrantyTag(t.own)}`
+    : !d ? "" : !d.approved ? '<span class="tag warn">new</span>' : isWeak(d) ? '<span class="warn">Weak Wi-Fi</span>' : d.online ? '<span class="dot on"></span><span class="sr">Online</span>' : status(d);
+  return `<div class="line ${d && !d.online ? "off" : ""}" data-open="${t.ref}"><span class="ico">${svgIcon(t.icon)}</span>
+    <span class="main"><button class="n">${esc(t.name)}</button>${sub.length ? `<span class="hint">${esc(sub.join(" · "))}</span>` : ""}</span><span class="num">${right}</span><span class="chev">›</span></div>`;
+}
+
+function renderThings() {
+  const all = allThings(), q = $("#search").value.trim(), st = S.state;
+  const pick = $("#filter");
+  const opts = FILTERS.filter(([k, , has, , some]) => !some || k === S.filter || all.some(has)).map(([k, l]) => `<option value="${k}">${l}</option>`).join("");
+  if (pick._opts !== opts && document.activeElement !== pick) { pick.innerHTML = opts; pick._opts = opts; }
+  pick.value = S.filter;
+  $("#group").value = S.groupBy;
+  $("#only").hidden = !S.only;
+  if (S.only) $("#only").innerHTML = `${esc(S.only.label)} <span aria-hidden="true">×</span><span class="sr">Show everything again</span>`;
+  const [, , has, buying] = FILTERS.find(([k]) => k === S.filter);
+  $("#layout").hidden = $("#group").hidden = S.filter === "signal";
+  if (!wide.matches) $("#layout").hidden = true;
+  $("#item-lock").hidden = !buying || st.settings.password;
+  $$("#layout button").forEach((b) => { b.classList.toggle("on", b.dataset.l === S.layoutAs); b.setAttribute("aria-pressed", b.dataset.l === S.layoutAs); });
+  const isTable = wide.matches && (S.layoutAs === "table" || S.filter === "signal");
+  $("#view-things").classList.toggle("wide", isTable);
+  const list = all.filter((t) => has(t) && onlyThis(t) && (!q || matches(t, q)));
+  if (S.filter === "signal") { $("#count").textContent = ""; return renderWifi(list.map((t) => t.dev)); }
+  const paid = list.reduce((s, t) => s + (t.own.price || 0), 0);
+  $("#count").textContent = [plural(list.length, "thing"), buying && paid ? `${money(paid, true)} paid` : ""].filter(Boolean).join(" · ");
+  const by = S.only?.k === S.groupBy ? "none" : S.groupBy;
+  const kinds = [...st.groups.map((g) => ({ label: g.label, has: (t) => t.dev?.group === g.id })), { label: "Not on the network", has: (t) => !t.dev }];
+  const sections = (by === "none" ? [{ label: "", has: () => true }] : by === "type" ? kinds
+    : [...used(by).map((v) => ({ label: v, has: (t) => t[by] === v })), { label: by === "room" ? "No room yet" : "Nobody's in particular", has: (t) => !t[by] }])
+    .map((s) => ({ ...s, list: list.filter(s.has) })).filter((s) => s.list.length);
+  $("#list").innerHTML = !sections.length ? `<div class="empty">${q ? "Nothing matches." : S.filter === "home" || buying ? "Nothing here yet. Add an item with +, or open a device and add what you paid." : "Nothing here."}</div>`
+    : isTable ? table(sections, buying ? OWN_COLS : NET_COLS)
+    : sections.map((s) => `${s.label ? `<h2 class="list-h">${esc(s.label)}</h2>` : ""}<div class="card list">${s.list.sort((a, b) => a.name.localeCompare(b.name)).map((t) => thingRow(t, by, buying)).join("")}</div>`).join("");
+  applyRates();
+}
 function applyRates() {
   const dv = S.live?.devices || {};
   for (const el of $$("[data-lr]")) {
     const r = dv[el.dataset.lr];
-    el.textContent = r && mbps(r.down + r.up) >= 0.05 ? `${fmtRate(r.down + r.up)} Mbps ` : "";
+    el.textContent = r && mbps(r.down + r.up) >= 0.05 ? `${fmtRate(r.down + r.up)} Mbps` : "";
   }
 }
-
-const netTag = (d) => (d.other_net ? `<span class="tag net">${d.guest ? "guest network" : "other network"}</span>` : "");
-
-function matches(d, q) {
-  if (!q) return true;
-  const hay = [d.name, d.owner, d.room, d.ip, d.mac, d.active_mac, d.vendor, d.model, d.auto?.kind, d.label, d.notes, groupInfo(d.group).label].join(" ").toLowerCase();
-  return q.toLowerCase().split(/\s+/).every((w) => hay.includes(w));
-}
-
-const FILTERS = [
-  ["online", "Online", (d) => !d.retired && d.online],
-  ["all", "All", (d) => !d.retired],
-  ["new", "To review", (d) => !d.retired && !d.approved],
-  ["wifi", "Wi-Fi signal", (d) => !d.retired && signalOf(d) !== null],
-  ["retired", "Retired", (d) => !!d.retired],
-];
-function renderDevices() {
-  const st = S.state, q = $("#search").value.trim();
-  $("#dev-filter").innerHTML = FILTERS.map(([k, label, has]) => `<button data-f="${k}" class="${S.devFilter === k ? "on" : ""}" aria-pressed="${S.devFilter === k}">${label} <span>${st.devices.filter(has).length}</span></button>`).join("");
-  $("#group-by").hidden = S.devFilter === "wifi";
-  if (S.devFilter === "wifi") return renderWifi(q);
-  const has = FILTERS.find(([k]) => k === S.devFilter)[2];
-  const devs = st.devices.filter((d) => has(d) && matches(d, q));
-  $("#dev-count").textContent = plural(devs.length, "device") + (q ? ` matching “${q}”` : "");
-  const by = S.groupBy;
-  const sections = (by === "none" ? [{ label: "", has: () => true }]
-    : by === "type" ? st.groups.map((g) => ({ ...g, has: (d) => d.group === g.id }))
-    : [...used(by).map((v) => ({ label: v, color: "#38bdf8", has: (d) => d[by] === v })),
-      { label: by === "room" ? "No room yet" : "No owner yet", color: "#94a3b8", has: (d) => !d[by] }])
-    .map((s) => ({ ...s, list: devs.filter(s.has) })).filter((s) => s.list.length);
-  $("#device-groups").innerHTML = !sections.length ? `<div class="card empty">No devices match.</div>`
-    : wide.matches ? devTable(sections)
-    : sections.map((s) => `<div class="card group">${s.label ? `<div class="group-h"><i data-c="${s.color}"></i><b>${esc(s.label)}</b><span>${s.list.length}</span></div>` : ""}
-      ${s.list.sort((a, b) => (b.online - a.online) || (a.name || "").localeCompare(b.name || "")).map(devRow).join("")}</div>`).join("");
-  paintVars($("#device-groups"));
-  applyRates();
-}
-function paintVars(root) {
-  $$(".group-h i", root).forEach((i) => (i.style.background = i.dataset.c));
-  $$(".ico[data-c]", root).forEach((i) => (i.style.background = i.dataset.c + "22"));
-}
-$("#search").addEventListener("input", renderDevices);
-$("#dev-filter").addEventListener("click", (e) => {
-  const b = e.target.closest("button"); if (!b) return;
-  S.devFilter = b.dataset.f;
-  renderDevices();
+$("#list").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-sort]");
+  if (!b) return;
+  const k = b.dataset.sort;
+  S.sort = { k, dir: S.sort.k === k ? -S.sort.dir : ["price", "bought", "files"].includes(k) ? -1 : 1 };
+  renderThings();
+  $(`[data-sort="${k}"]`).focus();
 });
-$("#dev-group").addEventListener("click", (e) => {
-  const b = e.target.closest("button"); if (!b) return;
-  setGroupBy(b.dataset.g);
-  renderDevices();
-});
-function setGroupBy(g) {
-  S.groupBy = ["type", "room", "owner", "none"].includes(g) ? g : "type";
-  $$("#dev-group button").forEach((x) => x.classList.toggle("on", x.dataset.g === S.groupBy));
-  try { localStorage.setItem("groupBy", S.groupBy); } catch (e) { /* private mode */ }
-}
+$("#search").addEventListener("input", renderThings);
+$("#filter").addEventListener("change", (e) => { S.filter = e.target.value; e.target.blur(); renderThings(); });
+$("#only").onclick = () => { showOnly(null); renderThings(); };
+function keep(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* private mode */ } }
+$("#group").addEventListener("change", (e) => { S.groupBy = e.target.value; keep("groupBy", S.groupBy); renderThings(); });
+$("#layout").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) { S.layoutAs = b.dataset.l; keep("layoutAs", S.layoutAs); renderThings(); } });
+$("#item-new").onclick = () => openSheet("new");
+$("#item-print").onclick = () => { $("#more").open = false; startLabels(owned().map((t) => t.ref)); };
+document.addEventListener("click", (e) => { if (!e.target.closest("#more")) $("#more").open = false; });
 document.addEventListener("click", (e) => {
   const r = e.target.closest("[data-open]");
-  if (r && !e.target.closest("[data-act], a")) openSheet(r.dataset.open);
+  if (r && !e.target.closest("[data-act], a")) openSheet(r.dataset.open, { edit: !!r.dataset.edit });
 });
 
 // ------------------------------------------------------------------ WI-FI SIGNAL
@@ -911,34 +891,32 @@ function verdict(w) {
 async function loadWifi() {
   if (S.wifi && Date.now() / 1000 - S.wifi.now < 60) return;
   S.wifi = await api("/api/wifi");
-  if (S.view === "devices" && S.devFilter === "wifi") renderDevices();
+  if (S.view === "things" && S.filter === "signal") renderThings();
 }
-function renderWifi(q) {
-  const box = $("#device-groups");
+function renderWifi(devs) {
+  const box = $("#list");
   loadWifi().catch(() => {});
   if (!S.wifi) { box.innerHTML = `<div class="card empty">Loading…</div>`; return; }
-  const all = active().filter((d) => S.wifi.devices[d.mac] || signalOf(d) !== null).map((d) => ({ d, w: S.wifi.devices[d.mac] }));
-  const list = all.filter(({ d }) => matches(d, q)).sort((a, b) => (b.w?.weak || 0) - (a.w?.weak || 0) || (a.w?.avg ?? a.d.rssi) - (b.w?.avg ?? b.d.rssi));
+  const all = devs.map((d) => ({ d, w: S.wifi.devices[d.mac] }));
+  const list = [...all].sort((a, b) => (b.w?.weak || 0) - (a.w?.weak || 0) || (a.w?.avg ?? a.d.rssi) - (b.w?.avg ?? b.d.rssi));
   // rooms, once at least two have a Wi-Fi device in them
   const rooms = used("room").map((r) => { const l = all.filter(({ d, w }) => w && d.room === r); return { r, n: l.length, avg: l.reduce((s, { w }) => s + w.avg, 0) / l.length }; })
     .filter((x) => x.n).sort((a, b) => a.avg - b.avg);
   const row = ({ d, w }) => {
-    const g = groupInfo(d.group), [c, text] = w ? verdict(w) : ["", "Collecting…"];
+    const [c, text] = w ? verdict(w) : ["", "Collecting…"];
     const tag = `<span class="tag ${c}">${esc(text)}</span>`, now = bars(d, true) || `<span class="none">offline</span>`;
-    const ico = `<span class="ico" data-c="${g.color}">${svgIcon(iconFor(d), g.color)}</span>`;
+    const ico = `<span class="ico">${svgIcon(iconFor(d))}</span>`;
     const nm = `<button class="n">${esc(d.name)}</button>`;
     return wide.matches ? `<tr data-open="${d.mac}"><td><div class="cell">${ico}<div class="main">${nm}</div></div></td><td>${esc(d.room) || '<span class="none">–</span>'}</td>
       <td>${esc((d.conn || "").replace(/ GHz.*/, " GHz")) || "–"}</td><td>${now}</td><td>${w ? `${dbm(w.avg)} dBm` : "–"}</td><td>${w ? `${dbm(w.lo)} dBm` : "–"}</td><td>${tag}</td><td>${w ? sigSpark(w) : ""}</td></tr>`
-      : `<div class="dev" data-open="${d.mac}">${ico}<div class="main">${nm}<div class="d">${w ? `avg ${dbm(w.avg)}, low ${dbm(w.lo)}` : "no history yet"}</div>${w ? sigSpark(w) : ""}</div>
-      <div class="r"><div>${now}</div>${tag}</div></div>`;
+      : `<div class="line" data-open="${d.mac}">${ico}<div class="main">${nm}<div class="hint">${w ? `avg ${dbm(w.avg)}, low ${dbm(w.lo)}` : "no history yet"}</div>${w ? sigSpark(w) : ""}</div>
+      <div class="num">${now}<br>${tag}</div></div>`;
   };
-  $("#dev-count").textContent = "";
   box.innerHTML = `<div class="card table-card wifi-card"><h2>Wi-Fi signal, last 24 hours</h2>
-    <div class="hint">Weakest first. Closer to zero is stronger; below −75 dBm (the dashed line) most devices struggle. Gaps mean the device or the NAS was off.</div>
+    <div class="hint">Weakest first, for what is online now. Closer to zero is stronger; below −75 dBm (the dashed line) most devices struggle. Gaps mean the device or the NAS was off.</div>
     ${rooms.length > 1 ? `<div class="rooms">${rooms.map((x) => `<span class="room ${x.avg <= WEAK ? "warn" : ""}"><b>${esc(x.r)}</b> ${dbm(x.avg)} dBm</span>`).join("")}</div>` : ""}
-    ${!list.length ? `<div class="empty">No Wi-Fi devices${q ? " match" : " yet"}.</div>` : wide.matches ? `<table class="devs"><thead><tr>${["Name", "Room", "Band", "Now", "Average", "Lowest", "Verdict", "24 hours"].map((h) => `<th scope="col">${h}</th>`).join("")}</tr></thead>
+    ${!list.length ? `<div class="empty">No Wi-Fi devices online.</div>` : wide.matches ? `<table class="devs"><thead><tr>${["Name", "Room", "Band", "Now", "Average", "Lowest", "Verdict", "24 hours"].map((h) => `<th scope="col">${h}</th>`).join("")}</tr></thead>
     <tbody>${list.map(row).join("")}</tbody></table>` : list.map(row).join("")}</div>`;
-  paintVars(box);
 }
 
 // The chart in the device panel: average line, lowest-to-highest band, crosshair with the exact values.
@@ -981,22 +959,24 @@ async function loadSignal(d, days) {
 // Things you own: items that aren't on the network, and devices with purchase details or receipts.
 // A "ref" names one: a MAC address, or "item-7".
 const CATS = {
-  appliance: ["Appliance", "washer", "#38bdf8"], electronics: ["Electronics", "tv", "#f472b6"], furniture: ["Furniture", "sofa", "#a78bfa"],
-  tools: ["Tools", "tool", "#fbbf24"], kitchen: ["Kitchen", "cup", "#2dd4bf"], garden: ["Garden", "leaf", "#34d399"],
-  sport: ["Bikes & sport", "bike", "#60a5fa"], valuables: ["Jewellery & valuables", "gem", "#f87171"], other: ["Other", "box", "#94a3b8"],
+  appliance: ["Appliance", "washer"], electronics: ["Electronics", "tv"], furniture: ["Furniture", "sofa"],
+  tools: ["Tools", "tool"], kitchen: ["Kitchen", "cup"], garden: ["Garden", "leaf"],
+  sport: ["Bikes & sport", "bike"], valuables: ["Jewellery & valuables", "gem"], other: ["Other", "box"],
 };
 const isItem = (ref) => /^item-\d+$/.test(ref || "");
 const filesOf = (ref) => S.state.files[ref] || [];
 const hasOwn = (o) => !!o && Object.keys(o).length > 0;
 function itemThing(it) {
-  const [kind, icon, color] = CATS[it.category] || CATS.other;
-  return { ...it, own: it.own || {}, kind, icon, color };
+  const [kind, icon] = CATS[it.category] || CATS.other;
+  return { ...it, own: it.own || {}, kind, icon };
 }
 function deviceThing(d) {
   const g = groupInfo(d.group);
-  return { ref: d.mac, name: d.name, owner: d.owner, room: d.room, notes: d.notes, own: d.own || {}, kind: d.auto?.kind || g.label, icon: iconFor(d), color: g.color, dev: d };
+  return { ref: d.mac, name: d.name, owner: d.owner, room: d.room, notes: d.notes, own: d.own || {}, kind: d.auto?.kind || g.label, icon: iconFor(d), retired: !!d.retired, dev: d };
 }
-const things = () => [...S.state.items.map(itemThing), ...S.state.devices.filter((d) => hasOwn(d.own) || filesOf(d.mac).length).map(deviceThing)];
+const allThings = () => [...S.state.items.map(itemThing), ...S.state.devices.map(deviceThing)];
+// what you have purchase details or receipts for, and every item
+const owned = () => [...S.state.items.map(itemThing), ...S.state.devices.filter((d) => hasOwn(d.own) || filesOf(d.mac).length).map(deviceThing)];
 function thingOf(ref) {
   if (isItem(ref)) { const it = S.state.items.find((x) => x.ref === ref); return it && itemThing(it); }
   const d = byMac()[ref];
@@ -1039,92 +1019,21 @@ function parsePrice(text) {
   return Number(s);
 }
 
-const ITEM_FILTERS = [
-  ["all", "All", () => true],
-  ["home", "Not on network", (t) => !t.dev],
-  ["net", "Network devices", (t) => !!t.dev],
-  ["warranty", "Warranty", (t) => !!t.own.warranty],
-  ["noreceipt", "No receipt", (t) => !filesOf(t.ref).length],
-];
-const ITEM_COLS = [
-  ["name", "Name", (t) => t.name.toLowerCase()], ["room", "Room", (t) => (t.room || "").toLowerCase()], ["owner", "Owner", (t) => (t.owner || "").toLowerCase()],
-  ["bought", "Bought", (t) => t.own.bought || ""], ["price", "Price", (t) => t.own.price ?? ""], ["warranty", "Warranty", (t) => t.own.warranty || ""], ["files", "Receipts", (t) => filesOf(t.ref).length || ""],
-];
-const thingIcon = (t) => `<span class="ico" data-c="${t.color}">${svgIcon(t.icon, t.color)}</span>`;
-
-function renderItems() {
-  if (S.print) return renderLabels();
-  $("#labels-card").hidden = true;
-  $("#items-main").hidden = false;
-  const all = things(), q = $("#item-search").value.trim().toLowerCase(), se = S.state.settings;
-  const priced = all.filter((t) => t.own.price != null), total = priced.reduce((s, t) => s + t.own.price, 0);
-  const soon = all.filter((t) => { const w = warranty(t.own); return w && w.n >= 0 && w.n <= SOON; });
-  const nofile = all.filter((t) => !filesOf(t.ref).length);
-  const tile = (label, v, note, f, c = "") => `<button class="tile ${c}" data-if="${f}"><span class="label">${label}</span><b>${esc(v)}</b><span class="hint">${esc(note)}</span></button>`;
-  $("#item-tiles").innerHTML = tile("Items", all.length, `${all.filter((t) => t.dev).length} on the network`, "all")
-    + tile("Total paid", money(total, true), `${priced.length} of ${all.length} have a price`, "all")
-    + tile("Warranty ending", soon.length, `in the next ${SOON} days`, "warranty", soon.length ? "warn" : "")
-    + tile("No receipt", nofile.length, "nothing attached", "noreceipt");
-  $("#item-lock").hidden = se.password;
-  $("#item-filter").innerHTML = ITEM_FILTERS.map(([k, l, f]) => `<button data-if="${k}" class="${S.itemFilter === k ? "on" : ""}">${l} <span>${all.filter(f).length}</span></button>`).join("");
-  const add = $("#item-device"), rest = active().filter((d) => !hasOwn(d.own) && !filesOf(d.mac).length).sort((a, b) => a.name.localeCompare(b.name));
-  if (document.activeElement !== add) add.innerHTML = `<option value="">Add a network device…</option>${rest.map((d) => `<option value="${d.mac}">${esc(d.name)}${d.ip ? ` (${esc(d.ip)})` : ""}</option>`).join("")}`;
-  const { k, dir } = S.itemSort, key = ITEM_COLS.find((c) => c[0] === k)[2];
-  const list = all.filter(ITEM_FILTERS.find((f) => f[0] === S.itemFilter)[2])
-    .filter((t) => !q || [t.name, t.kind, t.room, t.owner, t.notes, t.own.maker, t.own.model, t.own.serial, t.own.shop].join(" ").toLowerCase().includes(q))
-    .sort((a, b) => { const x = key(a), y = key(b); return x === y ? a.name.localeCompare(b.name) : x === "" ? 1 : y === "" ? -1 : (x < y ? -1 : 1) * dir; }); // blanks last either way
-  const none = '<span class="none">–</span>', box = $("#item-list");
-  const what = (t) => [t.kind, t.own.maker, t.own.model].filter(Boolean).join(" · ");
-  if (!list.length) {
-    box.innerHTML = `<div class="empty">${all.length ? "Nothing matches." : "Nothing here yet. Add an item, or add purchase details to a network device."}</div>`;
-  } else if (wide.matches) {
-    box.innerHTML = `<table class="devs"><thead><tr>${ITEM_COLS.map(([c, l]) => `<th scope="col" ${c === k ? `aria-sort="${dir > 0 ? "ascending" : "descending"}"` : ""}><button data-isort="${c}">${l}${c === k ? `<i>${dir > 0 ? "▲" : "▼"}</i>` : ""}</button></th>`).join("")}</tr></thead><tbody>
-      ${list.map((t) => `<tr data-open="${t.ref}"><td><div class="cell">${thingIcon(t)}<div class="main"><button class="n">${esc(t.name)}</button><div class="hint">${esc(what(t))}</div></div></div></td>
-      <td>${esc(t.room) || none}</td><td>${esc(t.owner) || none}</td><td class="nowrap">${esc(day(t.own.bought)) || none}</td><td class="nowrap">${t.own.price != null ? esc(money(t.own.price)) : none}</td>
-      <td class="nowrap">${warrantyTag(t.own) || none}</td><td>${filesOf(t.ref).length || none}</td></tr>`).join("")}</tbody></table>`;
-  } else {
-    box.innerHTML = list.map((t) => `<div class="dev" data-open="${t.ref}">${thingIcon(t)}<div class="main"><button class="n">${esc(t.name)}</button>
-      <div class="d">${esc([what(t), t.room].filter(Boolean).join(" · "))}</div></div>
-      <div class="r"><div>${t.own.price != null ? esc(money(t.own.price)) : ""}</div>${warrantyTag(t.own)}</div></div>`).join("");
-  }
-  paintVars(box);
-}
-$("#item-search").addEventListener("input", renderItems);
-$("#item-device").addEventListener("change", (e) => {
-  const mac = e.target.value;
-  e.target.value = "";
-  e.target.blur();
-  if (mac) { S.folds[0] = true; openSheet(mac, "#own"); }
-});
-$("#view-items").addEventListener("click", (e) => {
-  const f = e.target.closest("[data-if]"), s = e.target.closest("[data-isort]");
-  if (f) { S.itemFilter = f.dataset.if; renderItems(); }
-  if (s) {
-    const k = s.dataset.isort;
-    S.itemSort = { k, dir: S.itemSort.k === k ? -S.itemSort.dir : ["price", "bought", "files"].includes(k) ? -1 : 1 };
-    renderItems();
-  }
-});
-$("#item-new").onclick = () => openItem(null);
-$("#item-print").onclick = () => startLabels(things().map((t) => t.ref));
-
-// printable labels: a QR code that opens the thing in this page
+// ---- printable labels: a QR code that opens the thing in this page
 function startLabels(refs) {
-  S.print = { refs, off: new Set() };
+  S.print = refs;
   closeSheet();
-  goTo("items");
+  goTo("labels");
 }
+let labelsKey = "";
 function renderLabels() {
-  const card = $("#labels-card");
-  $("#items-main").hidden = true;
-  card.hidden = false;
-  const key = S.print.refs.join();
-  if (card.dataset.key === key && $("#labels").children.length) return; // keep the ticks while the page refreshes
-  card.dataset.key = key;
-  const list = S.print.refs.map(thingOf).filter(Boolean).sort((a, b) => a.name.localeCompare(b.name));
-  $("#labels").innerHTML = list.map((t) => `<label class="lab"><input type="checkbox" checked data-lab="${t.ref}" aria-label="Print the label for ${esc(t.name)}">
+  const refs = S.print || [], key = refs.join();
+  if (labelsKey === key && $("#labels").children.length) return; // keep the ticks while the page refreshes
+  labelsKey = key;
+  const list = refs.map(thingOf).filter(Boolean).sort((a, b) => a.name.localeCompare(b.name));
+  $("#labels").innerHTML = list.map((t) => `<label class="lab"><input type="checkbox" checked aria-label="Print the label for ${esc(t.name)}">
     <img src="/api/qr/${t.ref}" alt="" width="96" height="96"><span><b>${esc(t.name)}</b><small>${esc([t.room, t.owner].filter(Boolean).join(" · "))}</small><small>${isItem(t.ref) ? `No. ${t.ref.slice(5)}` : esc(t.ref)}</small></span></label>`).join("")
-    || `<div class="empty">Nothing to print yet. Add an item first.</div>`;
+    || `<div class="empty">Nothing to print yet. Add an item first, or open a device and choose Print a label.</div>`;
   $("#labels-host").textContent = location.origin;
   countLabels();
 }
@@ -1133,40 +1042,21 @@ function countLabels() {
   boxes.forEach((b) => b.parentElement.classList.toggle("off", !b.checked));
   $("#labels-print").disabled = !n;
   $("#labels-print").textContent = n ? `Print ${plural(n, "label")}` : "Print";
+  $("#labels-all").hidden = !boxes.length;
   $("#labels-all").textContent = n === boxes.length ? "Untick all" : "Tick all";
 }
 $("#labels").addEventListener("change", countLabels);
 $("#labels-all").onclick = () => { const b = $$("#labels input"), on = b.some((x) => !x.checked); b.forEach((x) => (x.checked = on)); countLabels(); };
 $("#labels-print").onclick = () => print();
-$("#labels-done").onclick = () => { S.print = null; $("#labels-card").dataset.key = ""; renderItems(); };
 
-// ---- purchase details and receipts, shared by the item and device panels
-function ownForm(o = {}) {
-  const f = (k, label, extra = "") => `<div class="form-row"><label for="o-${k}">${label}</label><input type="text" id="o-${k}" value="${esc(o[k] ?? "")}" autocomplete="off" ${extra}></div>`;
-  return `<div class="two">${f("maker", "Maker", 'maxlength="60"')}${f("model", "Model", 'maxlength="80"')}</div>
-    ${f("serial", "Serial number", 'maxlength="80"')}
-    <div class="two">${f("shop", "Bought from", 'maxlength="80"')}${f("price", `Price (${esc(S.state.settings.currency)})`, 'inputmode="decimal" maxlength="20"')}</div>
-    <div class="two"><div class="form-row"><label for="o-bought">Bought on</label><input type="date" id="o-bought" value="${esc(o.bought || "")}"></div>
-      <div class="form-row"><label for="o-warranty">Warranty until</label><input type="date" id="o-warranty" value="${esc(o.warranty || "")}"></div></div>
-    <div class="ideas" id="o-years"><span class="hint">Warranty length:</span>${[1, 2, 3, 5].map((n) => `<button type="button" class="idea" data-y="${n}">${plural(n, "year")}</button>`).join("")}</div>`;
-}
-const readOwn = () => ({ ...Object.fromEntries(["maker", "model", "serial", "shop", "bought", "warranty"].map((k) => [k, $(`#o-${k}`).value || null])), price: parsePrice($("#o-price").value) });
-function bindOwn() {
-  $("#o-years").onclick = (e) => {
-    const b = e.target.closest("[data-y]");
-    if (!b) return;
-    if (!$("#o-bought").value) { $("#o-bought").focus(); return; }
-    $("#o-warranty").value = addYears($("#o-bought").value, +b.dataset.y);
-  };
-}
-
-const filesBox = () => `<h3>Receipts, photos and manuals</h3><div id="files"></div>
-  <div class="actions"><label class="btn small file-btn">Add a photo or PDF<input type="file" id="f-files" class="sr" multiple accept="image/jpeg,image/png,image/webp,application/pdf"></label><span class="hint" id="files-msg" role="status"></span></div>`;
+// ---- receipts, photos and manuals
+const filesBox = () => `<h2 class="list-h">Receipts, photos and manuals</h2><div class="card list"><div id="files"></div>
+  <div class="actions"><label class="btn small file-btn">Add a photo or PDF<input type="file" id="f-files" class="sr" multiple accept="image/jpeg,image/png,image/webp,application/pdf"></label><span class="hint" id="files-msg" role="status"></span></div></div>`;
 function renderFiles(ref) {
   const size = (n) => (n < 1e6 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1048576).toFixed(1)} MB`);
   $("#files").innerHTML = filesOf(ref).map((f) => `<div class="file"><a href="/api/file/${f.id}" target="_blank" rel="noopener">${f.type.startsWith("image/") ? `<img src="/api/file/${f.id}" alt="" loading="lazy">` : '<span class="pdf">PDF</span>'}
     <span class="main"><b>${esc(f.name)}</b><span class="hint">${size(f.size)} · added ${esc(when(f.added))}</span></span></a>
-    <button class="btn small danger" data-delfile="${f.id}" aria-label="Delete ${esc(f.name)}">Delete</button></div>`).join("") || `<div class="hint">None yet.</div>`;
+    ${S.edit ? `<button class="btn small danger" data-delfile="${f.id}" aria-label="Delete ${esc(f.name)}">Delete</button>` : ""}</div>`).join("") || ``;
 }
 // Photos are made smaller here first. That also drops the place where they were taken.
 async function shrink(file) {
@@ -1208,62 +1098,18 @@ function bindFiles(ref) {
   };
 }
 
-// ---- the item panel (ref null: a new item)
-function openItem(ref) {
-  const it = ref ? S.state.items.find((x) => x.ref === ref) : { name: "", category: "appliance", own: {} };
-  S.sel = ref || "new";
-  $("#sheet").hidden = $("#sheet-bg").hidden = false;
-  if (!it) { $("#sh-name").textContent = "Not found"; $("#sh-sub").textContent = ""; $("#sh-icon").innerHTML = svgIcon("box"); $("#sh-body").innerHTML = `<div class="empty">This item has been deleted.</div>`; return; }
-  refreshSheetHeader();
-  $("#sh-body").innerHTML = `
-    <div class="form-row"><label for="i-name">Name</label><input type="text" id="i-name" value="${esc(it.name)}" placeholder="Washing machine" maxlength="80" autocomplete="off"></div>
-    <div class="form-row"><label for="i-cat">Type</label><select id="i-cat">${Object.entries(CATS).map(([k, [l]]) => `<option value="${k}" ${it.category === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
-    <div class="two">
-      <div class="form-row"><label for="i-owner">Owner</label><input type="text" id="i-owner" list="owners" value="${esc(it.owner || "")}" placeholder="Whose is it?" maxlength="40" autocomplete="off"></div>
-      <div class="form-row"><label for="i-room">Room</label><input type="text" id="i-room" list="rooms" value="${esc(it.room || "")}" placeholder="Where is it?" maxlength="40" autocomplete="off"></div>
-    </div>
-    ${ownForm(it.own || {})}
-    <div class="form-row"><label for="i-notes">Notes</label><textarea id="i-notes" maxlength="2000">${esc(it.notes || "")}</textarea></div>
-    <div class="actions"><button class="btn primary" id="i-save">${ref ? "Save" : "Add item"}</button><span class="hint" id="i-msg" role="status"></span></div>
-    ${ref ? `${filesBox()}<h3>More</h3><div class="actions"><button class="btn small" id="i-label">Print a label</button><button class="btn small danger" id="i-del">Delete item</button></div>`
-      : `<div class="hint">You can add receipts and photos once it's saved.</div>`}`;
-  $("#sh-body").scrollTop = 0;
-  bindOwn();
-  $("#i-save").onclick = async (e) => {
-    const b = e.currentTarget;
-    b.disabled = true;
-    try {
-      const j = await api(ref ? `/api/items/${ref}` : "/api/items", { name: $("#i-name").value, category: $("#i-cat").value, owner: $("#i-owner").value, room: $("#i-room").value, notes: $("#i-notes").value, own: readOwn() });
-      await loadState(true);
-      if (S.sel !== (ref || "new")) return;
-      if (!ref) { openItem(j.ref); $("#i-msg").textContent = "Added. Receipts and photos can go below."; }
-      else { refreshSheetHeader(); $("#i-msg").textContent = "Saved"; }
-    } catch (err) { if ($("#i-msg")) $("#i-msg").textContent = err.message; }
-    b.disabled = false;
-  };
-  if (!ref) { if (matchMedia("(hover: hover)").matches) $("#i-name").focus(); return; }
-  bindFiles(ref);
-  $("#i-label").onclick = () => startLabels([ref]);
-  $("#i-del").onclick = async () => {
-    const n = filesOf(ref).length;
-    if (!confirm(`Delete ${it.name}${n ? ` and its ${plural(n, "file")}` : ""}? It can't be undone.`)) return;
-    try { await api(`/api/items/${ref}/delete`, {}); closeSheet(); loadState(true); } catch (err) { $("#i-msg").textContent = err.message; }
-  };
-}
-
 // A label's QR code opens this page with the thing's ref after the #.
 function openFromHash() {
   let ref = "";
   try { ref = decodeURIComponent(location.hash.slice(1)); } catch (e) { /* not ours */ }
   if (!isItem(ref) && !/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/i.test(ref)) return;
   history.replaceState(null, "", location.pathname); // so a reload doesn't open it again
-  if (isItem(ref)) { S.print = null; goTo("items"); openItem(ref); return; }
-  const d = devOf(ref.toUpperCase());
-  if (d) { goTo("devices"); openSheet(d.mac); }
+  if (!isItem(ref)) ref = devOf(ref.toUpperCase())?.mac;
+  if (ref) { showOnly(null); goTo("things"); openSheet(ref); }
 }
 addEventListener("hashchange", () => { if (S.state) openFromHash(); });
 
-// ------------------------------------------------------------------ REVIEW
+// ------------------------------------------------------------------ TO SORT OUT
 // What is typed but not saved yet lives in S.drafts, so the 15-second refresh never loses it.
 const draft = (d) => ({ label: d.label || "", owner: d.owner || "", room: d.room || "", ...S.drafts[d.mac] });
 
@@ -1277,17 +1123,17 @@ function nameIdeas(d) {
 const ideaChips = (d) => nameIdeas(d).map((n) => `<button class="idea" data-idea="${esc(n)}">${esc(n)}</button>`).join("");
 
 function reviewCard(d) {
-  const g = groupInfo(d.group), v = draft(d), macs = byMac(), o = macs[d.maybe_same];
-  const same = o && !d.approved ? `<div class="same">Probably <b>${esc(o.name)}</b> (last seen ${esc(ago(o.last_seen))}) with a new private MAC.
+  const g = groupInfo(d.group), v = draft(d), o = byMac()[d.maybe_same];
+  const same = o && !d.approved ? `<div class="same">Probably <b>${esc(o.name)}</b> (last seen ${esc(ago(o.last_seen))}) with a new private address.
     <button class="btn small" data-act="same" data-mac="${d.mac}" data-into="${o.mac}">Yes, same device</button></div>` : "";
-  const facts = [d.vendor || (d.random_mac ? "Private (random) MAC" : "Unknown vendor"), d.model, d.ip, macNow(d), linkLabel(d)];
-  const field = (k, ph, list) => `<input type="text" data-f="${k}" value="${esc(v[k])}" placeholder="${esc(ph)}" aria-label="${k === "label" ? "Name" : k === "owner" ? "Owner" : "Room"}" ${list ? `list="${list}"` : ""} maxlength="${k === "label" ? 80 : 40}" autocomplete="off">`;
-  return `<div class="rev" data-rev="${d.mac}"><span class="ico" data-c="${g.color}">${svgIcon(iconFor(d), g.color)}</span>
+  const facts = [d.vendor || (d.random_mac ? "Hides its maker, as most phones do" : "Unknown maker"), d.model, linkLabel(d)];
+  const field = (k, ph, list) => `<input type="text" data-f="${k}" value="${esc(v[k])}" placeholder="${esc(ph)}" aria-label="${k === "label" ? "Name" : k === "owner" ? "Person" : "Room"}" ${list ? `list="${list}"` : ""} maxlength="${k === "label" ? 80 : 40}" autocomplete="off">`;
+  return `<div class="rev" data-rev="${d.mac}"><span class="ico">${svgIcon(iconFor(d))}</span>
     <div class="main"><div class="n click" data-open="${d.mac}"><b>${esc(d.name)}</b> <span class="tag">${esc(d.auto?.kind || g.label)}</span>${netTag(d)}</div>
     <div class="hint">${esc(facts.filter(Boolean).join(" · "))}</div>
     <div class="hint">First seen ${esc(when(d.first_seen))} · ${d.online ? "online now" : "last seen " + esc(ago(d.last_seen))}</div>${same}
-    <div class="quick">${field("label", `Name (now “${d.name}”)`)}${field("owner", "Owner", "owners")}${field("room", "Room", "rooms")}
-      <button class="btn small ${d.approved ? "" : "primary"}" data-act="keep" data-mac="${d.mac}">${d.approved ? "Save" : "Approve"}</button></div>
+    <div class="quick">${field("label", `Name (now “${d.name}”)`)}${field("owner", "Person", "owners")}${field("room", "Room", "rooms")}
+      <button class="btn small ${d.approved ? "" : "primary"}" data-act="keep" data-mac="${d.mac}">${d.approved ? "Save" : "I know it"}</button></div>
     <div class="ideas">${ideaChips(d)}</div></div></div>`;
 }
 
@@ -1300,41 +1146,39 @@ async function saveDraft(mac) {
 
 function renderReview() {
   // don't rebuild the list under someone's cursor
-  if ($("#view-review").contains(document.activeElement) && document.activeElement.matches("input")) return;
+  if ($("#view-tidy").contains(document.activeElement) && document.activeElement.matches("input")) return;
   const all = active();
   const fresh = all.filter((d) => !d.approved).sort((a, b) => b.first_seen - a.first_seen);
   const gone = all.filter((d) => d.approved && isGone(d)).sort((a, b) => a.last_seen - b.last_seen);
-  const poor = all.filter((d) => d.approved && d.poor_name && !isGone(d)).sort((a, b) => b.online - a.online || a.name.localeCompare(b.name));
+  const poor = all.filter(isPoor).sort((a, b) => b.online - a.online || a.name.localeCompare(b.name));
   $("#approve-all").hidden = fresh.length < 2;
-  $("#approve-all").dataset.act = "approve-all";
-  $("#review-list").innerHTML = fresh.length ? fresh.map(reviewCard).join("")
-    : `<div class="empty">Nothing to review. Every device on the network has been approved.</div>`;
+  $("#new-card").hidden = !fresh.length;
+  $("#tidy-none").hidden = !!(fresh.length || gone.length || poor.length);
+  $("#review-list").innerHTML = fresh.map(reviewCard).join("");
   $("#names-card").hidden = !poor.length;
-  $("#names-count").textContent = poor.length;
   $("#names-list").innerHTML = poor.map(reviewCard).join("");
   $("#gone-card").hidden = !gone.length;
   $("#gone-list").innerHTML = gone.map((d) => {
-    const g = groupInfo(d.group), now = d.ip && all.find((o) => o.online && o.ip === d.ip);
-    return `<div class="rev"><span class="ico" data-c="${g.color}">${svgIcon(iconFor(d), g.color)}</span>
+    const now = d.ip && all.find((o) => o.online && o.ip === d.ip);
+    return `<div class="rev"><span class="ico">${svgIcon(iconFor(d))}</span>
       <div class="main click" data-open="${d.mac}"><div class="n"><b>${esc(d.name)}</b></div>
-      <div class="hint">Last seen ${esc(ago(d.last_seen))}${now ? ` · its address ${esc(d.ip)} is now used by ${esc(now.name)}` : ""}</div></div>
+      <div class="hint">Last seen ${esc(ago(d.last_seen))}${now ? ` · ${esc(now.name)} now has its address` : ""}</div></div>
       <button class="btn small" data-act="retire" data-mac="${d.mac}">Retire</button></div>`;
   }).join("");
-  paintVars($("#view-review"));
 }
-$("#view-review").addEventListener("input", (e) => {
+$("#view-tidy").addEventListener("input", (e) => {
   const mac = e.target.closest("[data-rev]")?.dataset.rev;
   if (!mac || !e.target.dataset.f) return;
   (S.drafts[mac] ||= {})[e.target.dataset.f] = e.target.value;
   $(".ideas", e.target.closest("[data-rev]")).innerHTML = ideaChips(byMac()[mac]);
 });
-$("#view-review").addEventListener("keydown", (e) => {
+$("#view-tidy").addEventListener("keydown", (e) => {
   if (e.key !== "Enter" || !e.target.matches("input[data-f]")) return;
   const row = e.target.closest("[data-rev]");
   e.target.blur();
   $("[data-act=keep]", row).click();
 });
-$("#view-review").addEventListener("click", (e) => {
+$("#view-tidy").addEventListener("click", (e) => {
   const c = e.target.closest("[data-idea]");
   if (!c) return;
   const row = c.closest("[data-rev]"), mac = row.dataset.rev;
@@ -1409,7 +1253,7 @@ function foldDay(evs) {
 function renderEvents() {
   const evs = shownEvents(), a = S.act;
   const devs = [...S.state.devices].sort((x, y) => (x.name || "").localeCompare(y.name || ""));
-  const opts = `<option value="">Every device</option>` + devs.map((d) => `<option value="${d.mac}" ${a.mac === d.mac ? "selected" : ""}>${esc(d.name)}${d.ip ? ` (${esc(d.ip)})` : ""}</option>`).join("");
+  const opts = `<option value="">Every device</option>` + devs.map((d) => `<option value="${d.mac}" ${a.mac === d.mac ? "selected" : ""}>${esc(d.name)}</option>`).join("");
   const sel = $("#ev-device");
   if (sel !== document.activeElement && sel._opts !== opts) { sel.innerHTML = opts; sel._opts = opts; }
   sel.value = a.mac;
@@ -1451,7 +1295,7 @@ $("#ev-search").addEventListener("input", (e) => {
 });
 $("#ev-device").addEventListener("change", (e) => setActivityFilter({ mac: e.target.value }));
 
-// ------------------------------------------------------------------ ROUTER
+// ------------------------------------------------------------------ SETTINGS
 function renderRouter() {
   const st = S.state, r = st.router, se = st.settings;
   $("#router-card").innerHTML = `<div class="row between"><h2>Router</h2>
@@ -1489,12 +1333,11 @@ function renderSettings() {
       ${sw("alert_new", "New devices", "Something joins for the first time, or a retired device returns")}
       ${sw("alert_watch", "Chosen devices going offline", `Sent about ${dur(se.offline_after)} after a device drops, and again when it's back`)}
       <h3>Devices you're watching</h3>
-      ${watched.map((d) => `<div class="set"><span class="ico" data-c="${groupInfo(d.group).color}">${svgIcon(iconFor(d), groupInfo(d.group).color)}</span><span class="main click" data-open="${d.mac}"><b>${esc(d.name)}</b><span class="hint">${d.online ? "online" : `offline, last seen ${esc(ago(d.last_seen))}`}</span></span>
+      ${watched.map((d) => `<div class="set"><span class="ico">${svgIcon(iconFor(d))}</span><span class="main click" data-open="${d.mac}"><b>${esc(d.name)}</b><span class="hint">${d.online ? "online" : `offline, last seen ${esc(ago(d.last_seen))}`}</span></span>
         <button class="btn small" data-act="unwatch" data-mac="${d.mac}">Stop</button></div>`).join("") || `<div class="hint">None yet. Choose things that should always be on: a camera, a powerline adapter, a smart hub. Phones come and go, so leave those out.</div>`}
       <select id="watch-add" aria-label="Watch another device"><option value="">Watch another device…</option>${rest.map((d) => `<option value="${d.mac}">${esc(d.name)}${d.ip ? ` (${esc(d.ip)})` : ""}</option>`).join("")}</select>`;
-    paintVars($("#alerts-card"));
   }
-  if (!busy("#items-card")) $("#items-card").innerHTML = `<h2>Items</h2><label class="set"><span class="main"><b>Currency</b><span class="hint">Used for every price</span></span>
+  if (!busy("#items-card")) $("#items-card").innerHTML = `<h2>Purchases</h2><label class="set"><span class="main"><b>Currency</b><span class="hint">Used for every price</span></span>
     <select data-set="currency">${se.currencies.map((c) => `<option ${c === se.currency ? "selected" : ""}>${c}</option>`).join("")}</select></label>`;
   if (!busy("#scan-card")) $("#scan-card").innerHTML = `<div class="row between"><h2>Finding devices</h2>
     <button class="btn small" data-act="scan" ${!sc.enabled || sc.running ? "disabled" : ""}>${sc.running ? "Scanning…" : "Scan now"}</button></div>
@@ -1509,7 +1352,7 @@ function renderSettings() {
     <div class="actions">${se.changed.length ? '<button class="btn small" data-act="settings-reset">Back to the .env settings</button>' : ""}
       <a class="link" href="/api/export.csv">Export CSV</a><a class="link" href="/api/export.json">Export JSON</a></div>`;
 }
-$("#view-router").addEventListener("change", async (e) => {
+$("#view-settings").addEventListener("change", async (e) => {
   const el = e.target;
   try {
     if (el.id === "watch-add" && el.value) { const mac = el.value; el.blur(); await api(`/api/device/${mac}`, { watch: true }); }
@@ -1518,51 +1361,107 @@ $("#view-router").addEventListener("change", async (e) => {
   } catch (err) { alert(err.message); }
   loadState(true);
 });
-$("#view-router").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.id === "hook") $("[data-act=alert-save]").click(); });
+$("#view-settings").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.id === "hook") $("[data-act=alert-save]").click(); });
 
-// ------------------------------------------------------------------ DEVICE SHEET
-async function openSheet(mac, to) {
-  if (isItem(mac)) return openItem(mac);
-  S.sel = mac;
+// ------------------------------------------------------------------ ONE THING
+// The panel for a device or an item. It opens for reading; Edit turns it into a form that saves each field as you leave it.
+// S.sel = its ref, or "new" for an item that hasn't been added yet. S.full = the device's details from the server.
+async function openSheet(ref, o = {}) {
+  leaveField();
+  if ($("#sheet").hidden) S.opener = document.activeElement;
+  Object.assign(S, { sel: ref, edit: ref === "new" || !!o.edit, full: null, folds: {}, failed: new Set() });
   $("#sheet").hidden = $("#sheet-bg").hidden = false;
+  $("#f-msg").textContent = "";
+  $("#sh-body").innerHTML = "";
+  $("#sh-scroll").scrollTop = 0;
   refreshSheetHeader();
-  $("#sh-body").innerHTML = `<div class="empty">Loading…</div>`;
-  $$("#map .node").forEach((n) => n.classList.toggle("sel", n.dataset.mac === mac));
-  highlight(mac);
-  try {
-    const d = await api(`/api/device/${mac}`);
-    if (S.sel !== mac) return;
-    renderSheet(d);
-    if (to && $(to)) $(to).scrollIntoView();
-  } catch (e) { $("#sh-body").innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+  $("#sh-close").focus();
+  $$("#map .node").forEach((n) => n.classList.toggle("sel", n.dataset.mac === ref));
+  highlight(ref);
+  if (ref !== "new" && !isItem(ref)) {
+    try {
+      const d = await api(`/api/device/${ref}`);
+      if (S.sel !== ref) return;
+      S.full = d;
+    } catch (e) { if (S.sel === ref) $("#sh-body").innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  }
+  renderSheet();
 }
 function refreshSheetHeader() {
-  if (S.sel === "new" || isItem(S.sel)) {
-    const t = S.sel === "new" ? { name: "New item", kind: "Something that isn't on the network", icon: "box", color: CATS.other[2] } : thingOf(S.sel);
-    if (!t) return;
-    $("#sh-icon").innerHTML = svgIcon(t.icon, t.color);
-    $("#sh-icon").style.background = t.color + "22";
-    $("#sh-name").textContent = t.name;
-    $("#sh-sub").textContent = S.sel === "new" ? t.kind : `${t.kind} · No. ${S.sel.slice(5)}`;
-    return;
-  }
-  const d = byMac()[S.sel];
-  if (!d) return;
-  const g = groupInfo(d.group);
-  $("#sh-icon").innerHTML = svgIcon(iconFor(d), g.color);
-  $("#sh-icon").style.background = g.color + "22";
-  $("#sh-name").textContent = d.name;
-  $("#sh-sub").textContent = [d.auto?.kind || g.label, d.online ? "online" : `last seen ${ago(d.last_seen)}`].join(" · ");
+  const t = S.sel === "new" ? { name: "New item", icon: "box" } : thingOf(S.sel);
+  $("#sh-icon").innerHTML = svgIcon(t?.icon || "box");
+  $("#sh-name").textContent = t ? t.name : "Not found";
+  $("#sh-sub").innerHTML = !t ? "" : S.sel === "new" ? "Something that isn't on the network"
+    : [esc(t.kind), t.room && esc(t.room), t.dev && (t.dev.online ? '<span class="nowrap"><span class="dot on"></span> Online</span>' : `Last seen ${esc(ago(t.dev.last_seen))}`)].filter(Boolean).join(" · ");
+  $("#sh-edit").hidden = !t || S.sel === "new";
+  $("#sh-edit").textContent = S.edit ? "Done" : "Edit";
 }
 function closeSheet() {
+  if ($("#sheet").hidden) return;
+  leaveField();
   $("#sheet").hidden = $("#sheet-bg").hidden = true;
   S.sel = null;
   $$("#map .node.sel").forEach((n) => n.classList.remove("sel"));
   highlight(S.hover);
+  if (S.opener?.isConnected) S.opener.focus({ preventScroll: true });
 }
 $("#sh-close").onclick = closeSheet;
 $("#sheet-bg").onclick = closeSheet;
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeSheet(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeSheet();
+  if (e.key !== "Tab" || $("#sheet").hidden) return; // keep the keyboard inside the panel
+  const f = $$("button, a[href], input, select, textarea, summary", $("#sheet")).filter((el) => !el.disabled && el.offsetParent);
+  const [a, z] = [f[0], f[f.length - 1]];
+  if (!$("#sheet").contains(document.activeElement)) { e.preventDefault(); a.focus(); }
+  else if (e.shiftKey ? document.activeElement === a : document.activeElement === z) { e.preventDefault(); (e.shiftKey ? z : a).focus(); }
+});
+
+// ---- saving. A field saves when it changes and you leave it, one request at a time, in order.
+let saving = Promise.resolve();
+const leaveField = () => { if ($("#sheet").contains(document.activeElement)) document.activeElement.blur(); };
+document.addEventListener("visibilitychange", () => { if (document.hidden) leaveField(); });
+function valueOf(el) {
+  const k = el.dataset.k, v = el.type === "checkbox" ? el.checked : k === "own.price" ? parsePrice(el.value) : el.value;
+  return k.startsWith("own.") ? { own: { [k.slice(4)]: v === "" ? null : v } } : { [k]: v };
+}
+const say = (text, bad) => { $("#f-msg").textContent = text; $("#f-msg").classList.toggle("bad", !!bad); };
+function saveField(el) {
+  const ref = S.sel, k = el.dataset.k, name = thingOf(ref)?.name;
+  saving = saving.then(async () => {
+    try {
+      const j = await api(isItem(ref) ? `/api/items/${ref}` : `/api/device/${ref}`, valueOf(el));
+      if (S.sel === ref) { S.failed.delete(k); if (!isItem(ref)) S.full = j; }
+      delete S.drafts[ref];
+      await loadState(true);
+      if (S.sel === ref && !S.failed.size) say("Saved");
+    } catch (e) {
+      if (S.sel === ref) { S.failed.add(k); if (el.type === "checkbox") el.checked = !el.checked; say(e.message, true); }
+      else alert(`${name}: a change wasn't saved. ${e.message}`);
+    }
+  });
+  return saving;
+}
+$("#sh-body").addEventListener("change", (e) => { if (e.target.dataset.k && S.sel !== "new") saveField(e.target); });
+$("#sh-edit").onclick = async () => {
+  if (!S.edit) { S.edit = true; say(""); renderSheet(); $("#sh-scroll").scrollTop = 0; return; }
+  const ref = S.sel;
+  leaveField();
+  await saving;
+  if (S.sel !== ref || S.failed.size) return; // the message says what is wrong
+  S.edit = false;
+  say("");
+  renderSheet();
+  $("#sh-scroll").scrollTop = 0;
+};
+async function addItem() {
+  const body = { own: {} };
+  try {
+    for (const el of $$("#sh-body [data-k]")) { const { own, ...o } = valueOf(el); Object.assign(body, o); Object.assign(body.own, own); }
+    const j = await api("/api/items", body);
+    await loadState(true);
+    openSheet(j.ref);
+  } catch (err) { say(err.message, true); }
+}
 
 // Anything that can have devices behind it. Network gear first.
 function parents(d) {
@@ -1573,161 +1472,208 @@ function mergeTargets(d) {
     .sort((a, b) => (b.group === d.group) - (a.group === d.group) || a.name.localeCompare(b.name));
 }
 
-function renderSheet(d) {
-  const st = S.state, sig = d.signals || {}, md = sig.mdns || {}, sd = sig.ssdp || {};
-  const auto = d.auto || {};
-  const opts = [`<option value="auto">Automatic: ${esc(groupInfo(auto.group).label)}</option>`]
-    .concat(st.groups.map((g) => `<option value="${g.id}" ${d.group_manual === g.id ? "selected" : ""}>${esc(g.label)}</option>`));
-  const live = S.live?.devices?.[d.mac];
+function renderSheet() {
+  const t = S.sel === "new" ? { ...itemThing({ name: "", category: "appliance" }), ref: "new" } : thingOf(S.sel);
+  refreshSheetHeader();
+  if (!t) { $("#sh-body").innerHTML = `<div class="empty">This has been deleted.</div>`; return; }
+  const d = S.full;
+  $("#sh-body").innerHTML = S.edit ? editForm(t, d) : readView(t, d);
+  for (const el of $$("#sh-body .fold")) {
+    el.open = !!S.folds[el.id];
+    el.ontoggle = () => { S.folds[el.id] = el.open; if (el.id === "sig-box" && el.open) loadSignal(d, 1).catch(() => {}); };
+  }
+  if ($("#files")) bindFiles(t.ref);
+  if (S.edit) bindEdit(t);
+  else bindRead(t, d);
+}
+
+// ---- reading
+const fact = (k, v) => (v ? `<div class="fact"><span>${esc(k)}</span><span>${v}</span></div>` : "");
+function readView(t, d) {
+  const o = t.own, sig = signalOf(d || {});
+  const act = [];
+  if (d?.page) act.push(`<a class="btn" href="${esc(d.page)}" target="_blank" rel="noopener noreferrer">${svgIcon("open")}Open its page</a>`);
+  else if (d?.online && d.ip && !d.signals?.ports) act.push(`<button class="btn" id="f-page">${svgIcon("open")}Find its page</button>`);
+  if (d && !d.online && d.can_wake) act.push(`<button class="btn" id="f-wake">${svgIcon("power")}Wake it up</button>`);
+  const facts = [
+    fact("Person", esc(t.owner || "")),
+    d ? fact("Connection", esc(linkLabel(d)) + (d.mesh_parent ? `, through ${esc(byMac()[d.mesh_parent]?.name || d.mesh_parent)}` : "") + netTag(d)) : "",
+    sig !== null ? fact("Wi-Fi", `${bars(d)} ${signalWord(sig)}`) : "",
+    fact("Model", esc([o.maker, o.model || d?.model].filter(Boolean).join(" "))),
+    fact("Serial number", o.serial ? `<span class="mono">${esc(o.serial)}</span>` : ""),
+    fact("Bought", esc([day(o.bought), o.shop].filter(Boolean).join(", "))),
+    fact("Price", o.price != null ? esc(money(o.price)) : ""),
+    fact("Warranty", warrantyTag(o)),
+    fact("Notes", t.notes ? `<span class="notes">${esc(t.notes)}</span>` : ""),
+  ].join("");
+  return `${d && !d.approved ? newCard(d) : ""}
+    ${act.length ? `<div class="actions main-actions">${act.join("")}</div>` : ""}<div class="hint center" id="f-top" role="status"></div>
+    ${facts ? `<div class="card list">${facts}</div>` : ""}
+    ${d && !d.is_self ? `<div class="card list"><label class="set"><span class="main">Tell me if it goes offline</span><input type="checkbox" class="switch" data-k="watch" ${d.watch ? "checked" : ""}></label></div>` : ""}
+    ${filesBox()}
+    <div class="card list">
+      ${d ? `<details class="fold" id="sig-box" hidden><summary>Wi-Fi signal</summary><div class="seg small">${[[1, "24 h"], [7, "7 days"], [30, "30 days"]].map(([n, l]) => `<button data-days="${n}">${l}</button>`).join("")}</div>
+        <div id="sig-plot"></div><div class="hint" id="sig-read"></div></details>
+      <details class="fold" id="fold-hist"><summary>History</summary>${(d.events || []).slice(0, 8).map((e) => `<div class="ev"><time>${esc(when(e.ts))}</time><span class="k ${esc(e.kind)}"></span><span class="t">${esc(e.text)}</span></div>`).join("") || '<div class="hint">Nothing yet.</div>'}
+        ${(d.events || []).length > 8 ? `<div class="actions"><button class="btn small" data-go="activity" data-device="${d.mac}">See all</button></div>` : ""}</details>
+      <details class="fold" id="fold-net"><summary>Network details</summary>${netDetails(d)}</details>` : ""}
+      <details class="fold" id="fold-more"><summary>${d && !d.is_router ? "Label, merge or remove" : d ? "Label" : "Label or delete"}</summary>${d ? manage(d) : `<div class="actions"><button class="btn small" id="f-print">Print a label</button><button class="btn small danger" id="i-del">Delete item</button></div>`}</details>
+    </div>`;
+}
+function newCard(d) {
+  const o = byMac()[d.maybe_same];
+  return `<div class="card ask"><b>Do you know this device?</b>
+    <div class="hint">It first joined ${esc(when(d.first_seen))}.${d.vendor ? ` Made by ${esc(d.vendor)}.` : d.random_mac ? " It hides its maker, as most phones do." : ""} If it isn't yours, block it in your router's app and change the Wi-Fi password.</div>
+    ${o ? `<div class="same">It is probably <b>${esc(o.name)}</b>, last seen ${esc(ago(o.last_seen))}, with a new private address.</div>` : ""}
+    <div class="actions">${o ? `<button class="btn primary" id="f-same">Yes, it's ${esc(trunc(o.name, 20))}</button><button class="btn" id="f-know">Another one of ours</button>` : '<button class="btn primary" id="f-know">Yes, I know it</button>'}</div></div>`;
+}
+function netDetails(d) {
+  const sig = d.signals || {}, md = sig.mdns || {}, sd = sig.ssdp || {}, auto = d.auto || {};
+  const live = LIVE.includes(S.view) && S.live?.devices?.[d.mac];
   const kv = (k, v) => (v ? `<dt>${esc(k)}</dt><dd>${v}</dd>` : "");
-  const names = [["Router", sig.router?.name], ["DNS", sig.ptr], ["Bonjour", md.hostname], ["NetBIOS", sig.netbios], ["UPnP", sd.friendlyName]]
+  const found = [["Router", sig.router?.name], ["DNS", sig.ptr], ["Bonjour", md.hostname], ["NetBIOS", sig.netbios], ["UPnP", sd.friendlyName]]
     .filter(([, v]) => v).map(([k, v]) => `${esc(v)} <span class="tag">${k}</span>`).join("<br>");
-  const findPage = !d.page && d.online && d.ip && !sig.ports;
-  $("#sh-body").innerHTML = `
-    <div class="actions top-actions">${d.page ? `<a class="btn small" href="${esc(d.page)}" target="_blank" rel="noopener noreferrer">${svgIcon("open")}Open web page</a>` : ""}
-      ${findPage ? `<button class="btn small" id="f-page">${svgIcon("open")}Find its web page</button>` : ""}
-      ${!d.online && d.can_wake ? `<button class="btn small" id="f-wake">${svgIcon("power")}Wake it up</button>` : ""}<span class="hint" id="f-top" role="status"></span></div>
-    <div class="form-row"><label for="f-label">Name</label><input type="text" id="f-label" value="${esc(d.label || "")}" placeholder="${esc(d.name)}" maxlength="80"></div>
-    <div class="two">
-      <div class="form-row"><label for="f-owner">Owner</label><input type="text" id="f-owner" list="owners" value="${esc(d.owner || "")}" placeholder="Whose is it?" maxlength="40" autocomplete="off"></div>
-      <div class="form-row"><label for="f-room">Room</label><input type="text" id="f-room" list="rooms" value="${esc(d.room || "")}" placeholder="Where is it?" maxlength="40" autocomplete="off"></div>
-    </div>
-    <div class="form-row"><label for="f-group">Group</label><select id="f-group">${opts.join("")}</select></div>
-    ${d.is_router || d.mesh_node ? "" : `<div class="form-row"><label for="f-via">Connected through</label><select id="f-via">
-      <option value="">The router directly</option>${parents(d).map((p) => `<option value="${p.mac}" ${d.via === p.mac ? "selected" : ""}>${esc(p.name)} (${esc(p.ip || p.mac)})</option>`).join("")}</select>
-      ${d.indirect ? '<div class="hint">The router says “wired”, but this kind of device only has Wi-Fi. It is probably on an extender or powerline adapter: choose which one.</div>' : ""}</div>`}
-    <div class="form-row"><label for="f-notes">Notes</label><textarea id="f-notes" placeholder="Anything worth remembering…">${esc(d.notes || "")}</textarea></div>
-    <div class="form-row"><label class="toggle"><input type="checkbox" id="f-approved" ${d.approved ? "checked" : ""}> Approved (I know this device)</label></div>
-    ${d.is_self ? "" : `<div class="form-row"><label class="toggle"><input type="checkbox" id="f-watch" ${d.watch ? "checked" : ""}> Alert me if it goes offline</label></div>`}
-    <div class="actions"><button class="btn primary" id="f-save">Save</button><span class="hint" id="f-msg"></span></div>
-
-    <h3>Now</h3><dl class="kv">
-      ${kv("Status", d.online ? '<span class="tag good">online</span>' : `offline · last seen ${esc(when(d.last_seen))}`)}
-      ${kv("IP address", esc(d.ip || "–") + netTag(d))}
-      ${kv("Connection", esc(linkLabel(d)) + (d.mesh_parent ? ` via ${esc(byMac()[d.mesh_parent]?.name || d.mesh_parent)}` : ""))}
-      ${kv("Signal", signalOf(d) !== null ? `${bars(d, true)}${isWeak(d) ? ` <span class="tag ${d.rssi <= VERY_WEAK ? "bad" : "warn"}">${d.rssi <= VERY_WEAK ? "very weak" : "weak"}</span>` : ""}` : "")}
-    </dl>
-
-    <div id="sig-box" hidden><div class="row between"><h3>Wi-Fi signal</h3><div class="seg small">${[[1, "24 h"], [7, "7 days"], [30, "30 days"]].map(([n, t]) => `<button data-days="${n}">${t}</button>`).join("")}</div></div>
-      <div id="sig-plot"></div><div class="hint" id="sig-read"></div></div>
-
-    <h3>Recent history</h3>
-    ${(d.events || []).slice(0, 6).map((e) => `<div class="ev"><time>${esc(when(e.ts))}</time><span class="k ${esc(e.kind)}"></span><span class="t">${esc(e.text)}</span></div>`).join("") || '<div class="hint">–</div>'}
-    ${(d.events || []).length > 6 ? `<div class="actions"><button class="btn small" data-go="activity" data-device="${d.mac}">All its activity</button></div>` : ""}
-
-    <details class="fold" id="own"><summary>Purchase, warranty and receipts ${warrantyTag(d.own)}</summary>
-      ${ownForm(d.own || {})}
-      <div class="actions"><button class="btn primary" id="f-save2">Save</button><button class="btn small" id="f-label2">Print a label</button><span class="hint" id="f-msg2" role="status"></span></div>
-      ${filesBox()}
-    </details>
-    <details class="fold"><summary>Technical details</summary>
-      <div class="form-row"><label for="f-url">Web page address</label><input type="text" id="f-url" inputmode="url" value="${esc(d.url || "")}" placeholder="${esc(d.page || "http://…")}" maxlength="300" autocomplete="off">
-      <div class="hint">Only needed if “Open web page” is missing or goes to the wrong place. Save with the button above.</div></div><dl class="kv">
-      ${kv("MAC", `<span class="mono">${esc(macNow(d))}</span>${d.random_mac ? ' <span class="tag">private / random</span>' : ""}`)}
-      ${kv("Vendor", esc(d.vendor || (d.random_mac ? "Hidden by a private MAC" : "Unknown")))}
-      ${kv("Model", esc(d.model || ""))}
+  return `<dl class="kv">
+      ${kv("IP address", esc(d.ip || "–"))}
+      ${kv("MAC", `<span class="mono">${esc(macNow(d))}</span>${d.random_mac ? ' <span class="tag">private</span>' : ""}`)}
+      ${kv("Maker", esc(d.vendor || (d.random_mac ? "Hidden by a private MAC" : "Unknown")))}
+      ${kv("Signal", signalOf(d) !== null ? `${dbm(d.rssi)} dBm` : "")}
       ${kv("Link rate", d.link_tx ? `${d.link_tx} / ${d.link_rx ?? "–"} Mbps` : "")}
       ${kv("Traffic now", live ? `↓ ${fmtRate(live.down)} · ↑ ${fmtRate(live.up)} Mbps` : "")}
       ${kv("First seen", esc(when(d.first_seen)))}
       ${kv("Seen by", Object.entries(d.seen || {}).map(([k, v]) => `${esc(k)} ${esc(ago(v))}`).join(", "))}
-      ${kv("Names", names)}
-    </dl>
-
-    <h3>Why “${esc(groupInfo(auto.group).label)}”</h3>
-    <ul class="why">${(auto.why || []).map((w) => `<li>${esc(w)}</li>`).join("")}</ul>
-    <div class="hint">Confidence: ${esc(auto.confidence || "–")}${d.group_manual ? " · overridden by you" : ""}</div>
-
-    ${md.services?.length || sd.server || sd.types?.length ? `<h3>Discovered services</h3><dl class="kv">
+      ${kv("Names", found)}
       ${kv("Bonjour", (md.services || []).map(esc).join(", "))}
       ${kv("Bonjour names", (md.instances || []).map(esc).join(", "))}
       ${kv("Bonjour info", Object.entries(md.txt || {}).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(", "))}
       ${kv("UPnP", esc([sd.manufacturer, sd.modelName, sd.modelDescription].filter(Boolean).join(" ")))}
-      ${kv("UPnP server", esc(sd.server || ""))}</dl>` : ""}
-
-    <h3>Open ports</h3>
-    <div>${sig.ports ? (sig.ports.length ? sig.ports.map((p) => `<span class="tag">${p}</span>`).join(" ") : "None of the common ports are open") : "Not checked"}</div>
+      ${kv("UPnP server", esc(sd.server || ""))}
+      ${kv("Open ports", sig.ports ? sig.ports.map((p) => `<span class="tag">${p}</span>`).join(" ") || "None of the common ones" : "Not checked")}
+    </dl>
     <div class="actions"><button class="btn small" id="f-probe" ${d.online && d.ip ? "" : "disabled"}>Check common ports</button></div>
-
+    <h3>Why “${esc(groupInfo(auto.group).label)}”</h3>
+    <ul class="why">${(auto.why || []).map((w) => `<li>${esc(w)}</li>`).join("")}</ul>
+    <div class="hint">Confidence: ${esc(auto.confidence || "–")}${d.group_manual ? ". You chose the type yourself" : ""}</div>
     <h3>Addresses used</h3>
-    <dl class="kv">${(d.ips || []).map((i) => `<dt class="mono">${esc(i.ip)}</dt><dd>${esc(when(i.first_seen))} → ${esc(when(i.last_seen))}</dd>`).join("") || "<dd>–</dd>"}</dl>
-    </details>
-
-    ${d.is_router ? "" : `<details class="fold"><summary>Merge, retire or remove</summary><h3>Same device?</h3>
-    <div class="hint">Phones sometimes return with a new private MAC, and laptops have separate Wi-Fi and wired cards. Merging keeps one entry with both histories. You can split it again.</div>
+    <dl class="kv">${(d.ips || []).map((i) => `<dt class="mono">${esc(i.ip)}</dt><dd>${esc(when(i.first_seen))} to ${esc(when(i.last_seen))}</dd>`).join("") || "<dd>–</dd>"}</dl>`;
+}
+function manage(d) {
+  return `<div class="actions"><button class="btn small" id="f-print">Print a label</button></div>
+    ${d.is_router ? "" : `<h3>Same device?</h3>
+    <div class="hint">Phones sometimes return with a new private address, and laptops have separate Wi-Fi and wired cards. Merging keeps one entry with both histories. You can split it again.</div>
     ${(d.merged || []).map((m) => `<div class="merged"><span class="mono">${esc(m.mac)}</span> <span class="hint">${esc(m.name || "")}</span><button class="btn small" data-split="${m.mac}">Split</button></div>`).join("")}
     ${d.is_self || d.mesh_node ? "" : `<div class="row merge-row"><select id="f-into" aria-label="Merge into"><option value="">Merge into…</option>${mergeTargets(d).map((o) =>
       `<option value="${o.mac}">${esc(o.name)} (${esc(o.ip || "")}, ${o.online ? "online" : esc(ago(o.last_seen))})</option>`).join("")}</select>
       <button class="btn small" id="f-merge">Merge</button></div>`}
     <h3>No longer in use?</h3>
-    <div class="hint">${d.retired ? "Retired: hidden from the lists and the map, with its history kept." : "Retiring hides a device but keeps its details and history. If it ever comes back, you get an alert."}</div>
+    <div class="hint">${d.retired ? "Retired: hidden from the lists and the map, with its history kept." : "Retiring hides a device but keeps its details and history. You're told if it ever comes back."}${!d.retired && d.online ? " It has to be offline first." : ""}</div>
     <div class="actions">${d.retired ? '<button class="btn small" id="f-retire">Bring back</button>' : `<button class="btn small" id="f-retire" ${d.online ? "disabled" : ""}>Retire</button>`}
-      <button class="btn danger small" id="f-forget">Remove from inventory</button></div></details>`}`;
-  $$("#sh-body .fold").forEach((el, i) => { el.open = !!S.folds[i]; el.ontoggle = () => (S.folds[i] = el.open); });
+      <button class="btn danger small" id="f-forget">Remove for good</button></div>`}`;
+}
 
-  bindOwn();
-  bindFiles(d.mac);
-  $("#f-label2").onclick = () => startLabels([d.mac]);
-  $("#f-save").onclick = $("#f-save2").onclick = async (ev) => {
-    const msg = ev.currentTarget.id === "f-save2" ? "#f-msg2" : "#f-msg", top = $("#sh-body").scrollTop;
-    const g = $("#f-group").value;
-    try {
-      const nd = await api(`/api/device/${d.mac}`, {
-        owner: $("#f-owner").value, room: $("#f-room").value, ...($("#f-via") ? { via: $("#f-via").value } : {}),
-        label: $("#f-label").value, group: g === "auto" ? null : g,
-        notes: $("#f-notes").value, approved: $("#f-approved").checked, own: readOwn(), url: $("#f-url").value,
-        ...($("#f-watch") && $("#f-watch").checked !== !!d.watch ? { watch: $("#f-watch").checked } : {}),
-      });
-      await loadState(true);
-      if (S.sel !== d.mac) return;
-      renderSheet(nd);
-      refreshSheetHeader();
-      $(msg).textContent = "Saved";
-      $("#sh-body").scrollTop = top;
-    } catch (e) { if ($(msg)) $(msg).textContent = e.message; }
+function bindRead(t, d) {
+  $("#f-print").onclick = () => startLabels([t.ref]);
+  if ($("#i-del")) $("#i-del").onclick = async () => {
+    const n = filesOf(t.ref).length;
+    if (!confirm(`Delete ${t.name}${n ? ` and its ${plural(n, "file")}` : ""}? It can't be undone.`)) return;
+    try { await api(`/api/items/${t.ref}/delete`, {}); closeSheet(); loadState(true); } catch (err) { say(err.message, true); }
   };
+  if (!d) return;
+  const reload = async () => { const nd = await api(`/api/device/${d.mac}`); if (S.sel !== d.mac) return false; S.full = nd; renderSheet(); return true; };
   loadSignal(d, 1).catch(() => {});
   $$("#sig-box [data-days]").forEach((b) => (b.onclick = () => loadSignal(d, +b.dataset.days).catch(() => {})));
+  if ($("#f-know")) $("#f-know").onclick = async (e) => {
+    e.currentTarget.disabled = true;
+    try {
+      const nd = await api(`/api/device/${d.mac}`, { approved: true });
+      await loadState(true);
+      if (S.sel !== d.mac) return;
+      S.full = nd;
+      S.edit = !nd.label; // no name of its own yet: ask for one now
+      renderSheet();
+      if (S.edit) $("#f-label").focus();
+    } catch (err) { say(err.message, true); }
+  };
   if ($("#f-page")) $("#f-page").onclick = async (e) => {
     e.currentTarget.disabled = true;
     $("#f-top").textContent = "Looking…";
     try {
       await api(`/api/device/${d.mac}/probe`, {});
-      const nd = await api(`/api/device/${d.mac}`);
-      if (S.sel !== d.mac) return;
-      renderSheet(nd);
-      if (!nd.page) $("#f-top").textContent = "No web page found on the usual ports.";
+      if (await reload() && !S.full.page) $("#f-top").textContent = "It doesn't seem to have a page of its own.";
     } catch (err) { if ($("#f-top")) $("#f-top").textContent = err.message; }
   };
   if ($("#f-wake")) $("#f-wake").onclick = async (e) => {
     e.currentTarget.disabled = true;
-    try { await api(`/api/device/${d.mac}/wake`, {}); $("#f-top").textContent = "Signal sent. If the device allows Wake-on-LAN, it shows as online in a minute or two."; }
+    try { await api(`/api/device/${d.mac}/wake`, {}); $("#f-top").textContent = "Signal sent. If the device allows it, it comes online in a minute or two."; }
     catch (err) { $("#f-top").textContent = err.message; }
   };
   $("#f-probe").onclick = async (e) => {
     e.target.disabled = true; e.target.textContent = "Checking…";
-    try { await api(`/api/device/${d.mac}/probe`, {}); renderSheet(await api(`/api/device/${d.mac}`)); }
-    catch (err) { alert(err.message); }
+    try { await api(`/api/device/${d.mac}/probe`, {}); await reload(); } catch (err) { say(err.message, true); }
   };
   const act = async (path, body, next) => {
     try {
       const nd = await api(path, body);
       delete S.drafts[d.mac];
       await loadState(true);
-      if (next) openSheet(next); else { renderSheet(nd); refreshSheetHeader(); }
-    } catch (err) { alert(err.message); }
+      if (next) openSheet(next); else if (S.sel === d.mac) { S.full = nd; renderSheet(); }
+    } catch (err) { say(err.message, true); }
   };
+  if ($("#f-same")) $("#f-same").onclick = () => act(`/api/device/${d.mac}/merge`, { into: d.maybe_same }, d.maybe_same);
   if ($("#f-merge")) $("#f-merge").onclick = () => {
     const into = $("#f-into").value, o = byMac()[into];
     if (o && confirm(`Merge ${d.name} into ${o.name}? One entry stays, called ${o.name}.`)) act(`/api/device/${d.mac}/merge`, { into }, into);
   };
   $$("[data-split]", $("#sh-body")).forEach((b) => (b.onclick = () => act(`/api/device/${d.mac}/split`, { mac: b.dataset.split })));
   if ($("#f-retire")) $("#f-retire").onclick = () => act(`/api/device/${d.mac}`, { retired: !d.retired });
-  const f = $("#f-forget");
-  if (f) f.onclick = async () => {
+  if ($("#f-forget")) $("#f-forget").onclick = async () => {
     if (!confirm(`Remove ${d.name} from the inventory? ${hasOwn(d.own) || filesOf(d.mac).length ? "Its purchase details and receipts are deleted too, for good. " : ""}If it is still on the network it will come back as a new device.`)) return;
-    await api(`/api/device/${d.mac}/forget`, {});
-    closeSheet();
-    loadState(true);
+    try { await api(`/api/device/${d.mac}/forget`, {}); closeSheet(); loadState(true); } catch (err) { say(err.message, true); }
+  };
+}
+
+// ---- editing. data-k names the field for the server; own.* are purchase details.
+function editForm(t, d) {
+  const o = t.own, isNew = t.ref === "new";
+  const f = (k, label, v, extra = "") => `<div class="form-row"><label for="f-${k.replace("own.", "o-")}">${label}</label><input type="text" id="f-${k.replace("own.", "o-")}" data-k="${k}" value="${esc(v ?? "")}" autocomplete="off" ${extra}></div>`;
+  const kinds = d ? [`<option value="auto">Automatic (${esc(groupInfo(d.auto?.group).label)})</option>`].concat(S.state.groups.map((g) => `<option value="${g.id}" ${d.group_manual === g.id ? "selected" : ""}>${esc(g.label)}</option>`))
+    : Object.entries(CATS).map(([k, [l]]) => `<option value="${k}" ${t.category === k ? "selected" : ""}>${l}</option>`);
+  return `<div class="card">
+      ${d ? f("label", "Name", d.label, `placeholder="${esc(d.name)}" maxlength="80"`) : f("name", "Name", t.name, 'placeholder="Washing machine" maxlength="80"')}
+      ${d && !d.label && d.suggest?.length ? `<div class="ideas" id="f-ideas">${d.suggest.slice(0, 4).map((n) => `<button type="button" class="idea" data-idea="${esc(n)}">${esc(n)}</button>`).join("")}</div>` : ""}
+      <div class="two">${f("owner", "Person", t.owner, 'list="owners" placeholder="Whose is it?" maxlength="40"')}${f("room", "Room", t.room, 'list="rooms" placeholder="Where is it?" maxlength="40"')}</div>
+      <div class="form-row"><label for="f-kind">Type</label><select id="f-kind" data-k="${d ? "group" : "category"}">${kinds.join("")}</select></div>
+      ${!d || d.is_router || d.mesh_node ? "" : `<div class="form-row"><label for="f-via">Connected through</label><select id="f-via" data-k="via">
+        <option value="">The router directly</option>${parents(d).map((p) => `<option value="${p.mac}" ${d.via === p.mac ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>
+        ${d.indirect ? '<div class="hint">The router says “wired”, but this kind of device only has Wi-Fi. It is probably on an extender or powerline adapter: choose which one.</div>' : ""}</div>`}
+      <div class="form-row"><label for="f-notes">Notes</label><textarea id="f-notes" data-k="notes" maxlength="2000">${esc(t.notes || "")}</textarea></div>
+    </div>
+    <h2 class="list-h">Purchase and warranty</h2>
+    <div class="card">
+      ${S.state.settings.password ? "" : '<div class="hint">This page has no password, so anyone on your Wi-Fi can see what you add here.</div>'}
+      <div class="two">${f("own.maker", "Maker", o.maker, 'maxlength="60"')}${f("own.model", "Model", o.model, 'maxlength="80"')}</div>
+      ${f("own.serial", "Serial number", o.serial, 'maxlength="80"')}
+      <div class="two">${f("own.shop", "Bought from", o.shop, 'maxlength="80"')}${f("own.price", `Price (${esc(S.state.settings.currency)})`, o.price, 'inputmode="decimal" maxlength="20"')}</div>
+      <div class="two"><div class="form-row"><label for="f-o-bought">Bought on</label><input type="date" id="f-o-bought" data-k="own.bought" value="${esc(o.bought || "")}"></div>
+        <div class="form-row"><label for="f-o-warranty">Warranty until</label><input type="date" id="f-o-warranty" data-k="own.warranty" value="${esc(o.warranty || "")}"></div></div>
+      <div class="ideas" id="o-years"><span class="hint">Warranty length</span>${[1, 2, 3, 5].map((n) => `<button type="button" class="idea" data-y="${n}">${plural(n, "year")}</button>`).join("")}</div>
+    </div>
+    ${isNew ? '<div class="hint">You can add receipts and photos once it is added.</div><div class="actions"><button class="btn primary" id="i-add">Add item</button></div>' : filesBox()}
+    ${d ? `<h2 class="list-h">Network</h2><div class="card">${f("url", "Its web page", d.url, `inputmode="url" placeholder="${esc(d.page || "http://…")}" maxlength="300"`)}
+      <label class="set"><span class="main">I know this device</span><input type="checkbox" class="switch" data-k="approved" ${d.approved ? "checked" : ""}></label></div>` : ""}`;
+}
+function bindEdit(t) {
+  if (t.ref === "new") {
+    $("#i-add").onclick = async (e) => { const b = e.currentTarget; b.disabled = true; await addItem(); b.disabled = false; };
+    if (matchMedia("(hover: hover)").matches) $("#f-name").focus();
+  }
+  const set = (el, v) => { el.value = v; el.dispatchEvent(new Event("change", { bubbles: true })); };
+  if ($("#f-ideas")) $("#f-ideas").onclick = (e) => { const b = e.target.closest("[data-idea]"); if (b) set($("#f-label"), b.dataset.idea); };
+  $("#o-years").onclick = (e) => {
+    const b = e.target.closest("[data-y]");
+    if (!b) return;
+    if (!$("#f-o-bought").value) { say("Choose the day you bought it first", true); $("#f-o-bought").focus(); return; }
+    set($("#f-o-warranty"), addYears($("#f-o-bought").value, +b.dataset.y));
   };
 }
 
@@ -1741,10 +1687,14 @@ function startLive() {
 (async () => {
   let v = "home";
   try { v = sessionStorage.getItem("view") || "home"; } catch (e) { /* ignore */ }
-  try { setGroupBy(localStorage.getItem("groupBy")); } catch (e) { /* ignore */ }
+  try {
+    const g = localStorage.getItem("groupBy"), l = localStorage.getItem("layoutAs");
+    if (["type", "room", "owner", "none"].includes(g)) S.groupBy = g;
+    if (l === "table") S.layoutAs = l;
+  } catch (e) { /* private mode */ }
   await loadState(true);
   if (!S.state) { setTimeout(() => location.reload(), 10000); return; } // the app is still starting
-  showView(["home", "map", "devices", "items", "review", "activity", "router"].includes(v) ? v : "home");
+  showView(v !== "labels" && TITLES[v] ? v : "home");
   openFromHash();
   startLive();
   setInterval(() => loadState(false), 15000);

@@ -1,28 +1,32 @@
 # Home Network Inventory
 
-A small Docker app for the NAS that keeps an inventory of everything on the home network and draws a live map of it, with the ASUS router in the centre.
+A small Docker app for the NAS that knows everything in your home, on the network or not, and tells you when something needs a look. It has three tabs.
 
-- **Home page.** One look tells you whether all is well: how many devices are online, what needs review, weak Wi-Fi signals, Internet use right now and the latest activity.
+- **Home** says in one sentence whether anything needs a look, then lists what is worth doing: a new device to recognise, a room with weak Wi-Fi, a warranty about to end. Below that are your rooms.
+- **Things** is one list of everything: devices it finds on the network, and items you add yourself, such as a washing machine. Search it, group it by type, room or person, or switch to a table with every technical column.
+- **Map** shows how it all connects, live, with the router in the centre. **Options** adds IP addresses and offline devices, or hides kinds of device.
+
+Tap anything to read about it: how it connects, what you paid, its warranty, receipts and manuals. **Edit** turns the same page into a form, and each field saves as you leave it. The technical details are there too, folded away until you want them.
+
+Behind that:
+
 - **Finds devices on its own.** Anything that joins the network shows up within a couple of minutes, from two sources: the router's own client list and a scan from the NAS.
-- **Sorts them into groups**: network gear, NAS & servers, computers, phones & tablets, TV & media, smart home & IoT, cameras, printers. Each device shows *why* it was put in its group, and any group you set by hand always wins.
-- **Knows whose it is and where it is.** Give a device a name, owner and room straight from the Review list, with suggested names, and group the list by type, room or owner.
+- **Sorts them by type.** Each device shows *why* it was put there, and a type you choose always wins.
 - **One entry per real device.** Merge a phone that came back with a new private MAC, or a laptop's Wi-Fi and wired cards. Both histories are kept, and you can split them again.
-- **Sortable device list.** Sort by any column, filter to devices to review, and see each signal at a glance. On a phone it becomes a compact list, with the tabs in a bar at the bottom.
-- **Activity by day.** Search it or follow one device. A device that keeps coming and going takes one line, and time when the NAS was off is marked "Not monitored" instead of looking like every device left.
-- **Live network map.** The router is in the centre, the Internet, wired LAN, each Wi-Fi band and any AiMesh nodes branch off it, and every device hangs off the link it uses. Live throughput animates on the links, each kind of link (wired, 2.4, 5 and 6 GHz, AiMesh) has its own colour, and pointing at a device traces its path to the router. Toggles show or hide names, IP addresses, traffic and offline devices, and small graphs show the last two minutes of traffic.
-- **Security features.** A review queue for devices you haven't approved, alerts for new devices and for chosen devices that go offline, IP address history, a flag for private (random) MAC addresses, and a hint when a phone has probably come back with a new random MAC. The inventory exports to CSV and JSON.
+- **Alerts** for new devices, and for the ones you choose when they go offline.
+- **History** of who came and went, IP addresses used and Wi-Fi signal. Time when the NAS was off is marked "Not monitored" instead of looking like every device left.
 
-| Home | Devices |
+| Home | Things |
 | --- | --- |
-| <img src="docs/home.png" width="420"> | <img src="docs/devices.png" width="420"> |
+| <img src="docs/home.png" width="420"> | <img src="docs/things.png" width="420"> |
 
-| Wi-Fi signal | Map |
+| One device | Map |
 | --- | --- |
-| <img src="docs/wifi.png" width="420"> | <img src="docs/map.png" width="420"> |
+| <img src="docs/device.png" width="420"> | <img src="docs/map.png" width="420"> |
 
-| Items | Phone |
+| Phone | |
 | --- | --- |
-| <img src="docs/items.png" width="420"> | <img src="docs/phone.png" width="200"> |
+| <img src="docs/phone.png" width="200"> | <img src="docs/phone-device.png" width="200"> |
 
 *(Screenshots use demo data from the fake router in `tests/`.)*
 
@@ -53,13 +57,13 @@ It **never** calls `apply.cgi`, so it cannot change a setting.
 - UPnP/SSDP (TVs, NAS, gateways)
 - NetBIOS (Windows PCs)
 
-**Behind an extender or powerline adapter.** The router calls everything behind one "wired", even a Wi-Fi plug. The app points out devices that can't really be wired. Set **Connected through** on the device, and the extender gets its own branch on the map.
+**Behind an extender or powerline adapter.** The router calls everything behind one "wired", even a Wi-Fi plug. The app points out devices that can't really be wired. Open the device, tap **Edit** and set **Connected through**, and the extender gets its own branch on the map.
 
-**Old devices** can be retired: hidden from the lists and the map, but kept with their history. The Review tab suggests anything not seen for two weeks. If a retired device comes back, that raises an alert.
+**Old devices** can be retired: hidden from the lists and the map, but kept with their history. Home suggests anything not seen for two weeks. If a retired device comes back, that raises an alert.
 
 **After a restart** the app takes five minutes to see who is there, then writes one line to the activity log (when it was off, who joined, who is gone) instead of one per device.
 
-**Classification** is a set of readable rules in [`app/classify.py`](app/classify.py). Each clue adds points to a group, and the most points wins. The rules that fired appear on the device as "Why *Computers*", with a high, medium or low confidence. Wrong guesses are fixed with one tap, and the fix is kept.
+**Classification** is a set of readable rules in [`app/classify.py`](app/classify.py). Each clue adds points to a group, and the most points wins. The rules that fired appear under the device's *Network details* as "Why *Computers*", with a high, medium or low confidence. Wrong guesses are fixed with one tap, and the fix is kept.
 
 ## Throughput on the map
 
@@ -71,7 +75,7 @@ It **never** calls `apply.cgi`, so it cannot change a setting.
 
 Without Traffic Analyzer, the map shows the interface totals and each device's Wi-Fi link speed and signal. The page says when per-device traffic isn't available. Turning on Traffic Analyzer or Adaptive QoS switches off the router's hardware NAT acceleration. On a VDSL line that's fine; on a gigabit fibre line it can cap your speed.
 
-Traffic is only read while someone has Home, Map or Devices open (every 3 seconds). It stops a minute after the page closes, so the router isn't polled for nothing.
+Traffic is only read while someone has Things or Map open (every 3 seconds). It stops a minute after the page closes, so the router isn't polled for nothing.
 
 > **Check per-device directions on first run.** `getTraffic.asp` isn't documented by ASUS, and its format varies between firmware versions. The app assumes each row is `[mac, sent-to-device, received-from-device]`. If a device's ↓ and ↑ look swapped, or nothing shows, set `DEBUG_ENDPOINTS=1` and open `/api/debug/router?hook=/getTraffic.asp`. Send me the first few lines with the MACs blanked and I'll adjust the parser.
 
@@ -79,7 +83,7 @@ Traffic is only read while someone has Home, Map or Devices open (every 3 second
 
 Stock ASUS firmware allows **one admin web session at a time**. The app logs in once and reuses that session. It logs in again only when the router ends the session.
 
-- If you log in to the router's web page, the app's session may be ended, or yours may be. Before you log in, tap **Router → Pause 15 min**. The app logs out and stays away for 15 minutes.
+- If you log in to the router's web page, the app's session may be ended, or yours may be. Before you log in, open **Settings** and tap **Pause 15 min** under *Router*. The app logs out and stays away for 15 minutes.
 - A wrong password is tried once, then the app waits 30 minutes. That stops it tripping the router's login lockout or CAPTCHA.
 - **Create a separate account if your model allows it** (*Administration → System*). Most stock firmware has only one admin account, so the app usually uses the main one. The password lives only in `.env` on the NAS.
 
@@ -111,7 +115,7 @@ You need Container Station.
    On older Container Station versions, use `docker-compose` instead.
 6. Open **`http://<NAS-IP>:8089`**. On the iPhone, open it in Safari, then **Share → Add to Home Screen**.
 
-**First run.** Everything found in the first pass lands in **Review**. Approve the devices you recognise, or tap **Approve all**, then look at what's left. From then on, every new device raises an alert.
+**First run.** Everything found in the first pass is listed on Home as new. Name the devices you recognise, or tap **I know them all**, then look at what's left. From then on, every new device raises an alert.
 
 To update later, download the archive into a new folder, copy `.env` across, and run `sudo docker compose up -d --build`. The inventory is kept in the `inventory-data` volume.
 
@@ -123,20 +127,20 @@ Port 8089 is used directly on the NAS, so pick another with `PORT=` if 8089 is t
 
 ## Alerts, Wi-Fi history, Open and Wake
 
-- **Alerts.** In **Settings**, add an ntfy topic or a Slack, Discord or Home Assistant webhook, then tap **Send a test**. Tick **Alert me if it goes offline** on things that should always be on. You get one message when a watched device drops and one when it returns. If the app hears nothing from any device, it assumes its own connection is the problem and stays quiet. Nothing is sent while the NAS itself is off.
-- **Wi-Fi signal.** The app records each device's signal whenever it reads the router's list, and keeps 30 days. **Devices → Wi-Fi signal** lists the weakest first; a device's panel shows 24 hours, 7 days or 30 days.
-- **Open web page** goes to a device's own page. If it isn't known, **Find its web page** checks the usual ports, or you can type the address under *Technical details*.
+- **Alerts.** In **Settings**, add an ntfy topic or a Slack, Discord or Home Assistant webhook, then tap **Send a test**. Turn on **Tell me if it goes offline** on things that should always be on. You get one message when a watched device drops and one when it returns. If the app hears nothing from any device, it assumes its own connection is the problem and stays quiet. Nothing is sent while the NAS itself is off.
+- **Wi-Fi signal.** The app records each device's signal whenever it reads the router's list, and keeps 30 days. In **Things**, choose **Wi-Fi signal** to list the weakest first; a device's page shows 24 hours, 7 days or 30 days.
+- **Open its page** goes to a device's own web page. If it isn't known, **Find its page** checks the usual ports, or you can type the address under **Edit**.
 - **Wake it up** sends a Wake-on-LAN packet to an offline device. The device must have Wake-on-LAN turned on, and it usually needs a cable.
 
 Scan and alert settings changed in the page are kept in the database and win over `.env`. **Back to the .env settings** undoes them. Anyone who can open the page can change them, so set `APP_PASSWORD` if you share your network.
 
 ## Items: purchases, receipts and labels
 
-- **Items** lists what you own: things that aren't on the network, such as a washing machine or a bike, and any device you add purchase details to. It shows what you paid in total, warranties ending in the next 60 days, and what has no receipt. Home mentions a warranty in its last 30 days.
-- **Purchase details** are maker, model, serial number, shop, price, date and warranty. For a device they are in its panel, under *Purchase, warranty and receipts*.
+- **Items** are things that aren't on the network, such as a washing machine or a bike. Add one with **+** in Things. The list can show only purchases, what is under warranty or what has no receipt, with the total you paid. Home mentions a warranty in its last 30 days.
+- **Purchase details** are maker, model, serial number, shop, price, date and warranty. Devices have them too, under **Edit**.
 - **Receipts, photos and manuals** can be JPEG, PNG, WebP or PDF, up to 12 MB each and 20 for each thing. Large photos are made smaller in the browser first, which also removes the place where they were taken.
-- **Print labels** makes QR codes to stick on things. Scanning one on your home network opens that item. A code contains the address you are using when you print it, so print from the address you normally use, and give the NAS a fixed IP address.
-- **Export items to CSV** gives a list you can hand to an insurer. The receipts themselves are in the `files` folder inside the app's data folder, so back up the whole data folder, not only the database.
+- **Print labels**, in the **…** menu in Things, makes QR codes to stick on things. Scanning one on your home network opens that item. A code contains the address you are using when you print it, so print from the address you normally use, and give the NAS a fixed IP address.
+- **Export purchases**, in the same menu, gives a list you can hand to an insurer. The receipts themselves are in the `files` folder inside the app's data folder, so back up the whole data folder, not only the database.
 
 Set `APP_PASSWORD` before adding receipts. Without it, anyone on your network can open them.
 
@@ -155,7 +159,7 @@ Set `APP_PASSWORD` before adding receipts. Without it, anyone on your network ca
 | `SCAN` / `SCAN_SECONDS` | `1` / `120` | Network scan on/off and interval |
 | `SCAN_SUBNET` | from the router | e.g. `192.168.50.0/24`; at most 1,024 addresses are scanned |
 | `CLIENTS_SECONDS` | `60` | How often the router's client list is read |
-| `LIVE_SECONDS` | `3` | How often traffic is refreshed while Home, Map or Devices is open |
+| `LIVE_SECONDS` | `3` | How often traffic is refreshed while Things or Map is open |
 | `DEVICE_TRAFFIC` | `auto` | `auto` (use Traffic Analyzer if available), `on`, `off` |
 | `MDNS` / `SSDP` / `NETBIOS` | `1` | Discovery methods for names and device types |
 | `PORT_PROBE` | `0` | `1` = check 19 common TCP ports on each new device (helps classification; some IDS will notice). You can always check one device by hand from its page. |
@@ -181,16 +185,17 @@ Set `APP_PASSWORD` before adding receipts. Without it, anyone on your network ca
 | "Another admin is logged in" | Log out of the router's web page (or wait), then **Retry now** |
 | "The router's HTTPS certificate has changed" | Compare the fingerprint with the router's, then **Trust new certificate** |
 | "Scanning is off: this container isn't on the home network" | `network_mode: host` is missing or not allowed. Devices still come from the router. |
-| A device is in the wrong group | Open it, choose the group, Save. If a rule is plainly wrong for a common device, tell me what it is and I'll fix the rule. |
-| Phones keep appearing as new devices | iOS/Android private addresses. Per network they are normally stable. If "Rotate Wi-Fi address" is on, a new one appears now and then; the Review list points at the device it probably replaced. |
+| A device is in the wrong group | Open it, tap **Edit** and choose the type. If a rule is plainly wrong for a common device, tell me what it is and I'll fix the rule. |
+| Phones keep appearing as new devices | iOS/Android private addresses. Per network they are normally stable. If "Rotate Wi-Fi address" is on, a new one appears now and then; the new device's page points at the one it probably replaced. |
 
 ## Try it without the router
 
 ```sh
 pip install -r requirements.txt pytest
-python tests/fake_asus.py &                       # fake ASUS router on http://127.0.0.1:8443
-ROUTER_URL=http://127.0.0.1:8443 ROUTER_PASSWORD=pw SCAN=0 python -m app.server   # http://127.0.0.1:8089
+python tests/demo.py                              # a made-up home on http://127.0.0.1:8099 (Windows too)
 python -m pytest tests                            # parsing, classification, router session, cert pinning
 ```
+
+To run the two halves yourself, start `python tests/fake_asus.py`, then `ROUTER_URL=http://127.0.0.1:8443 ROUTER_PASSWORD=pw SCAN=0 python -m app.server`.
 
 `FAKE_TLS=1` runs the fake router over HTTPS with a throwaway certificate. `FAKE_TRAFFIC=0` behaves like a router with Traffic Analyzer off.

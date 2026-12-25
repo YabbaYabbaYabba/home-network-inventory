@@ -24,9 +24,9 @@ Behind that:
 | --- | --- |
 | <img src="docs/device.png" width="420"> | <img src="docs/map.png" width="420"> |
 
-| Phone | |
-| --- | --- |
-| <img src="docs/phone.png" width="200"> | <img src="docs/phone-device.png" width="200"> |
+| On a phone | One device | What's wrong? | Did the fix help? |
+| --- | --- | --- | --- |
+| <img src="docs/phone.png" width="200"> | <img src="docs/phone-device.png" width="200"> | <img src="docs/phone-check.png" width="200"> | <img src="docs/phone-fix.png" width="200"> |
 
 *(Screenshots use demo data from the fake router in `tests/`.)*
 

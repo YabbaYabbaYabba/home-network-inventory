@@ -9,6 +9,8 @@ A device holds   fix:   the one being tried now {kind, at, before, conn, n, tota
 
 from __future__ import annotations
 
+import re
+
 WEAK = -75               # dBm, as in doctor.py and the page
 SETTLE = 120             # seconds after "I've done this" that don't count: it may still be reconnecting
 FIRST, FIRST_N = 600, 5  # seconds and readings before "so far" says anything
@@ -20,6 +22,8 @@ KEEP = 8
 
 MOVES = ("phones",)                          # goes around the house, so its own place can't be changed
 CABLE = ("computers", "media", "servers", "printers", "cameras")
+# smart speakers have no network socket
+NO_SOCKET = re.compile(r"\b(echo|alexa|homepod|google home|home mini|nest (mini|audio|hub)|smart speaker)\b", re.I)
 
 
 def _good(avg: float, share: float) -> bool:
@@ -50,6 +54,11 @@ def last_day(inv, d: dict, now: float) -> dict | None:
         return {"avg": v, "weak": float(v <= WEAK), "n": 1} if v else None
     n = sum(k for _, k in slots)
     return {"avg": round(sum(a * k for a, k in slots) / n, 1), "weak": round(sum(a <= WEAK for a, _ in slots) / len(slots), 2), "n": n}
+
+
+def _has_socket(d: dict) -> bool:
+    text = " ".join(str(v or "") for v in (d.get("label"), d.get("name"), d.get("model"), (d.get("auto") or {}).get("kind")))
+    return not NO_SOCKET.search(re.sub(r"[-_]+", " ", text))
 
 
 def _nearby(inv, d: dict) -> list[str]:
@@ -87,7 +96,7 @@ def options(inv, d: dict) -> list[dict]:
     add("point", "Add a Wi-Fi point", f"Add a Wi-Fi point near {f'the {room}' if room else 'it'}.{help_too}",
         ["Put it halfway between the router and the weak spot, not in the weak spot itself.",
          "A mesh point of the same make as your router is the easiest to set up."])
-    if group in CABLE:
+    if group in CABLE and _has_socket(d):
         add("cable", "Use a cable", "Connect it with a network cable. That ends the problem for good.",
             ["Plug it into the router, a mesh point or a powerline adapter.", "Turn its Wi-Fi off if it stays on Wi-Fi.",
              "If it shows up here as a new device, open the new one and merge it into this one."])

@@ -544,12 +544,66 @@ function sizeLabels() {
   }
 }
 
+// Names start above or below their icon. Where that would cover another name or icon, move them to the clearest side.
+// Room is kept for the traffic line even while it is empty, so names stay put as traffic comes and goes.
+function placeLabels(L) {
+  const circles = [{ x: 0, y: 0, r: 40 }, { x: 0, y: -245, r: 28 }];
+  for (const h of L.hubs) {
+    circles.push({ x: h.x, y: h.y, r: 22 });
+    for (const d of h.items) circles.push({ x: d._x, y: d._y, r: 21 });
+  }
+  const solid = circles.map((c) => ({ x0: c.x - c.r, y0: c.y - c.r, x1: c.x + c.r, y1: c.y + c.r }));
+  if (S.traffic) solid.push({ x0: -75, y0: -145, x1: 100, y1: -122 });
+  const area = (a, b) => Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0)) * Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0));
+  const all = [];
+  for (const g of $$("#map .lbl")) {
+    const texts = [...g.querySelectorAll("text")];
+    if (!texts.length) continue;
+    const w = Math.max(S.traffic ? 66 : 0, ...texts.map((t) => (t.textContent ? t.getBBox().width : 0))) + 8;
+    const x = +texts[0].getAttribute("x"), top = +texts[0].getAttribute("y") - 13, bottom = +texts[texts.length - 1].getAttribute("y") + 5;
+    const c = g.parentNode.querySelector("circle.bg"), cx = +c.getAttribute("cx"), cy = +c.getAttribute("cy"), r = +c.getAttribute("r") + 5;
+    const h = bottom - top, fixed = !g.closest("[data-hub]");
+    const spots = [[0, 0]];
+    if (!fixed) {
+      const under = cy + r - top, over = cy - r - bottom, level = cy - (top + bottom) / 2, side = r + w / 2;
+      const back = top > cy ? over : under;
+      spots.push([0, back], [side, level], [-side, level]);
+      for (const sx of [1, -1]) for (const dy of [0, back]) spots.push([sx * w * 0.3, dy]);
+      for (const sx of [1, -1]) for (const dy of [under, over]) spots.push([sx * (w / 2 + 6), dy + (dy === under ? -10 : 10)]);
+      for (const sx of [1, -1]) for (const k of [-0.5, 0.5]) spots.push([sx * side, level + k * h]);
+    }
+    all.push({ g, spots, at: 0, own: { x: cx, y: cy }, box: (i) => ({ x0: x + spots[i][0] - w / 2, x1: x + spots[i][0] + w / 2, y0: top + spots[i][1], y1: bottom + spots[i][1] }) });
+  }
+  for (let pass = 0; pass < 6; pass++) {
+    let changed = false;
+    for (const l of all) {
+      let best = l.at, low = Infinity;
+      l.spots.forEach((_, i) => {
+        const b = l.box(i);
+        let cost = i * 4;   // earlier spots look tidier
+        for (const s of solid) cost += area(b, s) * 2;
+        for (const o of all) if (o !== l) cost += area(b, o.box(o.at)) * 2;
+        if (cost < low - 0.01) { low = cost; best = i; }
+      });
+      if (best !== l.at) { l.at = best; changed = true; }
+    }
+    if (!changed) break;
+  }
+  for (const l of all) {
+    const [dx, dy] = l.spots[l.at], b = l.box(l.at);
+    if (l.at) l.g.setAttribute("transform", `translate(${dx.toFixed(1)} ${dy.toFixed(1)})`);
+    L.box.x0 = Math.min(L.box.x0, b.x0 - 8); L.box.x1 = Math.max(L.box.x1, b.x1 + 8);
+    L.box.y0 = Math.min(L.box.y0, b.y0 - 8); L.box.y1 = Math.max(L.box.y1, b.y1 + 8);
+  }
+}
+
 function renderMap() {
   const st = S.state;
   renderLegend();
   renderToggles();
   const L = layout();
   S.layout = L;
+  const rates = S.traffic && !["unavailable", "off"].includes(S.live?.device_traffic);
   const routerDev = st.devices.find((d) => d.is_router);
   const parts = [];
   // guide rings
@@ -580,7 +634,7 @@ function renderMap() {
       if (S.labels) lines.push({ text: trunc(d.name, 18), cls: "name" });
       if (S.ips && d.ip) lines.push({ text: d.ip, cls: d.other_net ? "ip other" : "ip" });
       if (!d.online) lines.push({ text: d.last_seen ? `offline · ${ago(d.last_seen)}` : "offline", cls: "sm" });
-      else if (S.traffic) lines.push({ text: "", cls: "sm", attrs: `data-rate="${d.mac}"` });
+      else if (rates) lines.push({ text: "", cls: "sm", attrs: `data-rate="${d.mac}"` });
       parts.push(`<g class="node ${d.online ? "" : "offline"} ${S.sel === d.mac ? "sel" : ""}" data-mac="${d.mac}" data-hub="${esc(h.key)}" data-dev="${d.mac}">
         <circle class="bg" cx="${d._x.toFixed(1)}" cy="${d._y.toFixed(1)}" r="19" />
         ${iconPath(iconFor(d), d._x, d._y, 0.85)}
@@ -617,6 +671,7 @@ function renderMap() {
   svg.innerHTML = parts.join("");
   // the WAN text labels need explicit anchors (CSS sets middle)
   if (S.traffic) { $("#wan-d").style.textAnchor = "end"; $("#wan-u").style.textAnchor = "start"; }
+  placeLabels(L);
   const key = L.hubs.map((h) => h.key + h.items.length).join("|") + labelLines();
   if (S.fitNext || key !== mapKey) { fit(L.box); S.fitNext = false; }
   mapKey = key;

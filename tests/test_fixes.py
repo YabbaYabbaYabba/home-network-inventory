@@ -44,6 +44,17 @@ def last(d):
     return d["fixes"][-1]["result"]
 
 
+def test_no_cable_for_smart_speakers():
+    with weak() as (inv, d):
+        d["group_manual"] = "media"
+        for name in ("Echo Dot – Attic", "Old Echo", "Kitchen HomePod", "Google-Nest-Mini"):
+            d["label"] = name
+            assert "cable" not in kinds(inv, d), name
+        for name in ("Games console", "Living room TV", "Sonos Beam"):
+            d["label"] = name
+            assert "cable" in kinds(inv, d), name
+
+
 def test_suggestions_fit_the_device():
     with weak() as (inv, d):
         assert kinds(inv, d) == ["band", "move", "router", "point", "cable"]

@@ -25,6 +25,12 @@ def _brand(d: dict) -> str:
     return words[0] if words[0].lower() not in ("", "private", "unknown", "the", "shenzhen", "hangzhou", "chengdu", "hon") else ""
 
 
+def _is_vendor(d: dict, n: str) -> bool:
+    """n (from _norm) is only the maker's name, or the start of it."""
+    vendors = [_norm(d.get("vendor")), _norm(((d.get("signals") or {}).get("router") or {}).get("vendor"))]
+    return any(v and (v.startswith(n) or n.startswith(v)) for v in vendors)
+
+
 def is_poor(d: dict, name: str) -> bool:
     """The name is only a maker, a chip or a generic word, so it doesn't say which device this is."""
     if d.get("label"):
@@ -35,8 +41,34 @@ def is_poor(d: dict, name: str) -> bool:
     n = _norm(base)
     if not n:
         return True
-    vendors = [_norm(d.get("vendor")), _norm(((d.get("signals") or {}).get("router") or {}).get("vendor"))]
-    return any(v and (v.startswith(n) or n.startswith(v)) for v in vendors)
+    return _is_vendor(d, n)
+
+
+def own_names(d: dict) -> set[str]:
+    """What the device calls itself. Not its DNS name: that belongs to the IP address and can be the previous user's."""
+    sig = d.get("signals") or {}
+    r = sig.get("router") or {}
+    # router_name: the "name" is the nickname you gave it in the router, if there is one
+    found = (r.get("name"), r.get("router_name"), sig.get("netbios"), (sig.get("mdns") or {}).get("hostname"))
+    return {re.sub(r"\.local\.?$", "", n.strip().lower()) for n in found
+            if n and _norm(n) and not _is_vendor(d, _norm(n)) and not JUNK.match(n.strip())}
+
+
+# "Sams-iPhone", "Robin-s-S25", "Alex's laptop": a person's name first, and not a maker's or product's that looks like one
+OWNER = re.compile(r"^(?!(asus|nexus|windows|oneplus|galaxy|samsung|moto|vivo|oppo|xiaomi|redmi|realme|honor|huawei|nokia|lenovo|"
+                   r"pixel|poco|mi|note|tab|plus|pro|iphone|ipad|android|phone|tablet)\b)[^\W\d_]{2,}"
+                   r"(['\u2019]s?[ _-]+\w|[ _-]s[ _-]+\w|s[ _-]+(iphone|ipad|ipod|mbp|mba|macbook|imac|mac|air|apple|watch|phone|"
+                   r"tablet|galaxy|pixel|laptop|pc)\b)", re.I)
+
+
+def has_owner(name: str) -> bool:
+    """It says whose it is, so a visitor's phone won't have the same name. A model name proves nothing."""
+    return bool(OWNER.match(name))
+
+
+def is_distinct(name: str) -> bool:
+    """Good enough for two ports with consecutive addresses: "NAS1A2B3C", not "desktop"."""
+    return not POOR.match(name) and len(_norm(name)) >= 6 and name not in ("desktop", "laptop")
 
 
 def noun(d: dict, name: str) -> str:

@@ -83,6 +83,11 @@ def iface_for_ip(ip: str) -> tuple[str | None, str | None]:
 
 # ---------------------------------------------------------------- Wake-on-LAN
 
+def adjacent(a: str, b: str) -> bool:
+    """Consecutive factory addresses: usually two network ports of one device."""
+    return not is_random_mac(a) and not is_random_mac(b) and abs(int(a.replace(":", ""), 16) - int(b.replace(":", ""), 16)) == 1
+
+
 def magic_packet(mac: str) -> bytes:
     return b"\xff" * 6 + bytes.fromhex(mac.replace(":", "")) * 16
 

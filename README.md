@@ -12,7 +12,7 @@ Behind that:
 
 - **Finds devices on its own.** Anything that joins the network shows up within a couple of minutes, from two sources: the router's own client list and a scan from the NAS.
 - **Sorts them by type.** Each device shows *why* it was put there, and a type you choose always wins.
-- **One entry per real device.** Merge a phone that came back with a new private MAC, or a laptop's Wi-Fi and wired cards. Both histories are kept, and you can split them again.
+- **One entry per real device.** A device that returns with another MAC address is merged with its old entry when it is clearly the same one, such as a phone named after its owner or the second port of a NAS. If it isn't clear, the page suggests which one it could be. You can also merge by hand, such as a laptop's Wi-Fi and wired cards. Both histories are kept, and you can split them again.
 - **Alerts** for new devices, and for the ones you choose when they go offline.
 - **History** of who came and went, IP addresses used and Wi-Fi signal. Time when the NAS was off is marked "Not monitored" instead of looking like every device left.
 
@@ -208,7 +208,7 @@ Set `APP_PASSWORD` before adding receipts. Without it, anyone on your network ca
 | "The router's HTTPS certificate has changed" | Compare the fingerprint with the router's, then **Trust new certificate** |
 | "Scanning is off: this container isn't on the home network" | `network_mode: host` is missing or not allowed. Devices still come from the router. |
 | A device is in the wrong group | Open it, tap **Edit** and choose the type. If a rule is plainly wrong for a common device, tell me what it is and I'll fix the rule. |
-| Phones keep appearing as new devices | iOS/Android private addresses. Per network they are normally stable. If "Rotate Wi-Fi address" is on, a new one appears now and then; the new device's page points at the one it probably replaced. |
+| Phones keep appearing as new devices | iOS/Android private addresses. Per network they are normally stable. If "Rotate Wi-Fi address" is on, a new one appears now and then; a phone named after its owner ("Sams-iPhone") is then recognised and merged. One that is only called "iPhone" or "Galaxy-S25" could be anyone's, so the new device's page lists the ones it could be. |
 
 ## Try it without the router
 

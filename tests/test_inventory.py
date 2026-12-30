@@ -348,7 +348,8 @@ def test_merge_follows_the_new_mac_and_splits_again():
         inv.update_device(A, {"label": "Sam's iPad", "owner": "Sam", "approved": True})
         inv.devices[A]["online"] = False
         see(inv, B, "192.168.50.3", now, "iPad")
-        assert inv.devices[B]["maybe_same"] == A
+        inv.match_new()                               # just "iPad" could be anyone's: suggested, not merged
+        assert inv.devices[B]["maybe_same"] == [A]
         d = inv.merge(B, A)
         assert B not in inv.devices and d["name"] == "Sam's iPad" and d["online"] and d["ip"] == "192.168.50.3"
         assert d["active_mac"] == B and d["approved"]
@@ -366,6 +367,147 @@ def test_merge_follows_the_new_mac_and_splits_again():
         assert set(inv.devices) == {A, B} and inv.devices[A]["owner"] == "Sam"
         assert set(start().devices) == {A, B}
         refused(inv.merge, A, A)
+
+
+OLD, NEW = "DA:00:00:00:00:11", "DA:00:00:00:00:12"
+PORT1, PORT2 = "3C:22:FB:00:00:0F", "3C:22:FB:00:00:10"
+
+
+def returns(start, old, new, name, conn="5 GHz", gone=3600, new_name=None):
+    """A known device, gone for a while, and a new address that joins now."""
+    inv = start()
+    inv._settle_until = 0
+    now = time.time()
+    see(inv, old, "192.168.50.2", now - 90000, name, conn)
+    inv.update_device(old, {"label": "Known", "owner": "Sam"})
+    see(inv, old, "192.168.50.2", now - gone, name, conn)
+    inv.devices[old]["online"] = False
+    see(inv, new, "192.168.50.3", now, new_name or name, conn)
+    return inv, now
+
+
+def test_clear_match_is_merged():
+    for old, new, name, conn in ((OLD, NEW, "Sams-iPhone", "5 GHz"), (PORT1, PORT2, "NAS1A2B3C", "wired"),
+                                 (PORT1, NEW, "Sams-iPhone", "5 GHz")):
+        with inventory() as start:
+            inv, now = returns(start, old, new, name, conn)
+            inv.match_new()
+            assert list(inv.devices) == [old] and inv.devices[old]["name"] == "Known"
+            assert inv.devices[old]["approved"] and inv.devices[old]["ip"] == "192.168.50.3"
+            assert kinds(inv, "merged") == [f"Known is back with another address ({new[-5:]}), merged automatically"]
+            see(inv, new, "192.168.50.3", now + 60)
+            assert len(kinds(inv, "new")) == 2          # not announced again
+            inv.split(old, new)                         # a wrong merge stays undone, also after a restart
+            for i in (inv, start()):
+                i._settle_until = 0
+                i.devices[old]["online"] = False
+                i.match_new()
+                assert set(i.devices) == {old, new} and not i.devices[new]["maybe_same"]
+
+
+def test_unclear_match_is_only_suggested():
+    for old, new, name, conn in ((OLD, NEW, "iPhone", "5 GHz"), (OLD, NEW, "Galaxy-S25", "5 GHz"),
+                                 (OLD, NEW, "CPH2451", "5 GHz"), (OLD, NEW, "Samsung-Galaxy-S25", "5 GHz"),
+                                 (PORT1, PORT2, "SmartPlug-X", "2.4 GHz")):
+        with inventory() as start:
+            inv, _ = returns(start, old, new, name, conn)
+            inv.match_new()
+            assert set(inv.devices) == {old, new} and inv.devices[new]["maybe_same"] == [old], name
+
+
+def test_no_match():
+    with inventory() as start:                          # unrelated factory addresses, even with the same name
+        inv, _ = returns(start, PORT1, C, "NAS1A2B3C", "wired")
+        inv.match_new()
+        assert C in inv.devices and not inv.devices[C].get("maybe_same")
+    with inventory() as start:                          # the old one is used again after the new one joined
+        inv, now = returns(start, OLD, NEW, "Sams-iPhone")
+        see(inv, OLD, "192.168.50.2", now + 1800, "Sams-iPhone")
+        inv.match_new()
+        inv.devices[OLD]["online"] = False
+        inv.match_new()
+        assert set(inv.devices) == {OLD, NEW} and not inv.devices[NEW].get("maybe_same")
+    with inventory() as start:                          # two known devices fit: ask
+        inv, now = returns(start, OLD, NEW, "Sams-iPhone")
+        see(inv, B, "192.168.50.9", now - 80000, "Sams-iPhone")
+        inv.update_device(B, {"approved": True})
+        inv.devices[B]["online"] = False
+        inv.match_new()
+        assert inv.devices[NEW]["maybe_same"] == [OLD, B]
+    with inventory() as start:                          # not while it is still collecting who is there
+        inv, now = returns(start, OLD, NEW, "Sams-iPhone")
+        inv._settle_until = now + 60
+        inv.match_new()
+        assert NEW in inv.devices
+
+
+def test_match_waits_for_the_name_and_the_old_address():
+    with inventory() as start:
+        inv, now = returns(start, OLD, NEW, "Sams-iPhone", gone=30, new_name="unknown")
+        inv.devices[OLD]["online"] = True
+        inv.match_new()
+        assert NEW in inv.devices
+        inv.devices[NEW]["signals"]["router"] = {"name": "Sams-iPhone", "conn": "5 GHz"}
+        inv.match_new()
+        assert NEW in inv.devices                       # the old address is still listed
+        inv.devices[OLD]["online"] = False
+        inv.match_new()
+        assert list(inv.devices) == [OLD]
+
+
+def test_only_an_owners_name_is_proof():
+    from app.naming import has_owner
+    for n in ("sams-iphone", "robin-s-s25", "alex's laptop", "zo\u00e9\u2019s ipad", "mackenzies-iphone", "esperanzas-iphone", "sams-mbp"):
+        assert has_owner(n), n
+    for n in ("iphone", "ipad", "galaxy-s25", "galaxy-s-25", "samsung-galaxy-s25", "samsung-sm-s931b", "cph2451", "rmx3363", "m2101k6g",
+              "xiaomi-pad-7", "oneplus-12", "oneplus-phone", "nexus-5x", "nexus-tablet", "asus-phone", "windows-pc", "windows-phone",
+              "lenovo-tab-m10", "surface-pro", "moto-g-plus-5", "vivo-s-1", "redmi-note-10s", "iphone-plus", "desktop-ab12cd"):
+        assert not has_owner(n), n
+
+
+def test_a_router_nickname_doesnt_hide_the_real_name():
+    with inventory() as start:
+        inv, _ = returns(start, OLD, NEW, "Sams-iPhone")
+        inv.devices[OLD]["signals"]["router"] = {"name": "Dad phone", "router_name": "Sams-iPhone", "conn": "5 GHz"}
+        inv.match_new()
+        assert list(inv.devices) == [OLD]
+    with inventory() as start:                          # the maker's name isn't a name: these ports could be two boxes
+        inv, _ = returns(start, PORT1, PORT2, "Example", "wired")
+        for m in (PORT1, PORT2):
+            inv.devices[m]["vendor"] = "Example Networks Ltd"
+        inv.match_new()
+        assert set(inv.devices) == {PORT1, PORT2} and inv.devices[PORT2]["maybe_same"] == [PORT1]
+
+
+def test_a_device_named_at_once_is_still_suggested():
+    with inventory() as start:
+        inv, now = returns(start, OLD, NEW, "Sams-iPhone", gone=30)
+        inv.devices[OLD]["online"] = True
+        inv.match_new()
+        inv.update_device(NEW, {"label": "Sam's phone"})
+        inv.devices[OLD]["online"] = False
+        inv.match_new()
+        d = inv.devices[NEW]
+        assert d["approved"] and d["maybe_same"] == [OLD]     # asked, not merged
+        inv.update_device(NEW, {"other": True})
+        inv.match_new()
+        assert not d["maybe_same"]                            # "it's another one" is remembered
+        d["not_same"] = None
+        inv.match_new()
+        assert d["maybe_same"] == [OLD]
+        d["first_seen"] = now - 90000 + 1                     # and it stops asking after a day
+        inv.match_new()
+        assert not d["maybe_same"]
+
+
+def test_naming_a_device_means_you_know_it():
+    with inventory() as start:
+        inv = start()
+        see(inv, A, "192.168.50.2", time.time())
+        assert not inv.update_device(A, {"notes": "?"})["approved"]
+        assert not inv.update_device(A, {"label": ""})["approved"]
+        assert inv.update_device(A, {"label": "Lamp"})["approved"]
+        assert not inv.update_device(A, {"approved": False})["approved"]
 
 
 def test_retire_and_come_back():

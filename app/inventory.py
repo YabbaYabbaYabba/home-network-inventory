@@ -32,6 +32,8 @@ SETTLE_SECONDS = 300      # after a start, collect who is there before logging a
 ALERT_TITLES = {"back": "device is back", "down": "device offline", "up": "device back online", "test": "test alert"}
 WEB_PORTS = {80: "http", 443: "https", 8080: "http", 8443: "https", 5000: "http", 5001: "https"}
 GAP_SECONDS = 600         # off for longer than this is shown as time that was not monitored
+SUGGEST_SECONDS = 86400   # a device you named at once can still turn out to be an old one
+HANDOVER_SECONDS = 900    # the router may list an old address as online for a while after a device drops it
 SAME_VISIT_SECONDS = 180  # a merged device keeps its current address until that one goes quiet this long
 
 
@@ -198,7 +200,6 @@ class Inventory:
                  "label": None, "group_manual": None, "notes": "", "approved": False, "seen": {},
                  "owner": None, "room": None, "via": None, "retired": False}
             self.devices[mac] = d
-            self._maybe_same(d)
             self._event("new", mac, f"New device: {display_name(d)}" + (f" at {ip}" if ip else "")
                         + ("" if online else " (from the router's history, offline)"), alert=online)
         if online:
@@ -226,15 +227,45 @@ class Inventory:
             d["ip"] = ip
         return d
 
-    def _maybe_same(self, d: dict) -> None:
-        """Phones get a new random MAC now and then; point at the device it probably replaced."""
-        if not d["random_mac"]:
-            return
-        name = display_name(d)  # compared with the other's own name, not the one you gave it
-        for o in self.devices.values():
-            if o is not d and not o.get("retired") and o.get("random_mac") and display_name({**o, "label": None}) == name and not o.get("online"):
-                d["maybe_same"] = o["mac"]
-                break
+    def match_new(self) -> None:
+        """Has a new device only changed its address? A clear match is merged, others are suggested.
+
+        Runs after every pass, because names arrive late and the old address takes a while to go offline."""
+        if self._settle_until:
+            return  # just started: a device that hasn't been heard yet isn't gone
+        for d in list(self.devices.values()):
+            known = d.get("approved")  # never merged without asking, only suggested for a while
+            late = known and time.time() - d["first_seen"] > SUGGEST_SECONDS
+            if d.get("is_router") or d.get("is_self") or d.get("mesh_node") or (late and not d.get("maybe_same")):
+                continue
+            likely, clear = [], []
+            for o in self.devices.values() if not late else ():
+                if (o is d or o.get("online") or o.get("retired") or o.get("is_router") or o.get("is_self") or o.get("mesh_node")
+                        or (o.get("last_seen") or 0) > d["first_seen"] + HANDOVER_SECONDS  # both in use: two devices
+                        or o["first_seen"] >= d["first_seen"] or self._told_apart(d, o)):
+                    continue
+                private = d.get("random_mac") or o.get("random_mac")
+                ports = any(discovery.adjacent(a, b) for a in self.macs_of(d) for b in self.macs_of(o))
+                shared = naming.own_names(d) & naming.own_names(o)
+                if not ports and not (private and shared):
+                    continue
+                likely.append(o)
+                wired = d.get("conn") == o.get("conn") == "wired"
+                sure = naming.has_owner if private else naming.is_distinct
+                if o.get("approved") and not known and (private or wired) and any(sure(n) for n in shared):
+                    clear.append(o)
+            if len(clear) == 1:
+                self.merge(d["mac"], clear[0]["mac"], auto=True)
+                continue
+            likely.sort(key=lambda o: o.get("last_seen") or 0, reverse=True)
+            macs = [o["mac"] for o in likely[:3]]
+            if macs != (d.get("maybe_same") or []):
+                d["maybe_same"] = macs
+                self.save(d)
+
+    def _told_apart(self, a: dict, b: dict) -> bool:
+        """You split these two before, so they are never matched again."""
+        return any(m in (x.get("not_same") or []) for x, y in ((a, b), (b, a)) for m in self.macs_of(y))
 
     def reclassify(self, d: dict) -> None:
         d["auto"] = classify(d)
@@ -294,6 +325,11 @@ class Inventory:
             d["group_manual"] = g if g in GROUP_IDS else None
         if "notes" in changes:
             d["notes"] = str(changes["notes"] or "")[:2000]
+        if changes.get("other"):  # "it's another one": not any of the suggested devices
+            d["not_same"] = [*(d.get("not_same") or []), *(d.get("maybe_same") or [])]
+            d["maybe_same"] = None
+        if "approved" not in changes and any(changes.get(k) for k in ("label", "owner", "room")):
+            changes = {**changes, "approved": True}  # you wouldn't name a device you don't know
         if "approved" in changes:
             was = d.get("approved")
             d["approved"] = bool(changes["approved"])
@@ -318,13 +354,11 @@ class Inventory:
 
     def _repoint(self, old: str, new: str | None) -> None:
         for o in self.devices.values():
-            if o.get("via") == old or o.get("maybe_same") == old:
-                for k in ("via", "maybe_same"):
-                    if o.get(k) == old:
-                        o[k] = new if new != o["mac"] else None
+            if o.get("via") == old:
+                o["via"] = new if new != o["mac"] else None
                 self.save(o)
 
-    def merge(self, src: str, dst: str) -> dict:
+    def merge(self, src: str, dst: str, auto: bool = False) -> dict:
         """src is really dst (a new private MAC, or its other network card). Reversible with split()."""
         s, d = self.devices.get(src), self.devices.get(dst)
         if s is None or d is None or s is d:
@@ -363,11 +397,11 @@ class Inventory:
         self._repoint(src, dst)
         if d.get("via") and any(o.get("via") == dst for o in self.devices.values()):
             d["via"] = None
-        if d.get("maybe_same") in (src, dst):
-            d["maybe_same"] = None
+        d["maybe_same"] = None
         self.save(d)  # saved before src is deleted: a crash in between loses nothing
         self.store.delete_device(src, keep_history=True)
-        self._event("merged", dst, f"{name} ({src[-5:]}) merged into {display_name(d)}")
+        self._event("merged", dst, f"{display_name(d)} is back with another address ({src[-5:]}), merged automatically" if auto
+                    else f"{name} ({src[-5:]}) merged into {display_name(d)}")
         self.notify()
         return d
 
@@ -378,6 +412,7 @@ class Inventory:
             raise ValueError("That address isn't part of this device.")
         s = d["merged"].pop(src)
         self.alias.pop(src, None)
+        s["not_same"] = [*(s.get("not_same") or []), dst]
         s.update(mac=src, online=False, maybe_same=None, own=None)  # purchase details and receipts stay with dst
         s["last_seen"] = max(s.get("last_seen") or 0, (d.get("mac_seen") or {}).pop(src, 0))
         if s.get("via") not in self.devices or self.devices[s["via"]].get("via"):
@@ -563,6 +598,7 @@ class Inventory:
             if d.get("fix") and (d.get("seen") or {}).get("router") == now:
                 fixes.reading(self, d, now)
                 self.save(d)
+        self.match_new()
         self.rstate["last_clients"] = now
         self.notify()
 
@@ -712,7 +748,9 @@ class Inventory:
         if full:
             self.sstate["last_enrich"] = now
         for d in online.values():
-            self.save(d)
+            if self.devices.get(d["mac"]) is d:  # not merged into another one while the lookups ran
+                self.save(d)
+        self.match_new()
 
     async def probe_now(self, mac: str) -> list[int]:
         d = self.devices[mac]

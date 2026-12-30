@@ -248,6 +248,7 @@ function todo() {
   const fresh = all.filter((d) => !d.approved).sort((a, b) => b.first_seen - a.first_seen);
   if (fresh.length === 1) out.push({ icon: "question", c: "warn", t: `Do you know “${fresh[0].name}”?`, s: `New on your network, ${when(fresh[0].first_seen)}`, go: `data-open="${fresh[0].mac}"` });
   else if (fresh.length) out.push({ icon: "question", c: "warn", t: `${fresh.length} new devices`, s: names(fresh), go: 'data-go="tidy"' });
+  for (const d of all.filter((d) => d.approved && maybeSame(d).length)) out.push({ icon: "question", c: "info", t: `Did you already have “${d.name}”?`, s: `It could be ${names(maybeSame(d))} with a new address`, go: `data-open="${d.mac}"` });
   for (const d of all.filter((d) => d.fix)) {
     const f = d.fix, [t, c] = f.on ? ["", "info"] : FIX_SAYS[f.result];
     out.push({ icon: "wifi", c, t: f.on ? `Checking a fix: ${d.name}` : `${d.name}: ${t.charAt(0).toLowerCase() + t.slice(1)}`, s: f.on ? soFar(f) : FIX_DID[f.kind], go: `data-open="${d.mac}"` });
@@ -1292,10 +1293,12 @@ function nameIdeas(d) {
 }
 const ideaChips = (d) => nameIdeas(d).map((n) => `<button class="idea" data-idea="${esc(n)}">${esc(n)}</button>`).join("");
 
+const maybeSame = (d) => [].concat(d.maybe_same || []).map((m) => byMac()[m]).filter(Boolean);
+
 function reviewCard(d) {
-  const g = groupInfo(d.group), v = draft(d), o = byMac()[d.maybe_same];
-  const same = o && !d.approved ? `<div class="same">Probably <b>${esc(o.name)}</b> (last seen ${esc(ago(o.last_seen))}) with a new private address.
-    <button class="btn small" data-act="same" data-mac="${d.mac}" data-into="${o.mac}">Yes, same device</button></div>` : "";
+  const g = groupInfo(d.group), v = draft(d);
+  const same = maybeSame(d).map((o) => `<div class="same">Could be <b>${esc(o.name)}</b> (last seen ${esc(ago(o.last_seen))}) with a new address.
+    <button class="btn small" data-act="same" data-mac="${d.mac}" data-into="${o.mac}">Yes, same device</button></div>`).join("");
   const facts = [d.vendor || (d.random_mac ? "Hides its maker, as most phones do" : "Unknown maker"), d.model, linkLabel(d)];
   const field = (k, ph, list) => `<input type="text" data-f="${k}" value="${esc(v[k])}" placeholder="${esc(ph)}" aria-label="${k === "label" ? "Name" : k === "owner" ? "Person" : "Room"}" ${list ? `list="${list}"` : ""} maxlength="${k === "label" ? 80 : 40}" autocomplete="off">`;
   return `<div class="rev" data-rev="${d.mac}"><span class="ico">${svgIcon(iconFor(d))}</span>
@@ -1682,7 +1685,7 @@ function readView(t, d) {
     fact("Notes", t.notes ? `<span class="notes">${esc(t.notes)}</span>` : ""),
   ].join("");
   if (d && !d.is_router && !d.retired) act.push(`<button class="btn" data-check="${d.mac}">${svgIcon("question")}What's wrong?</button>`);
-  return `${d && !d.approved ? newCard(d) : ""}
+  return `${d && (!d.approved || maybeSame(d).length) ? newCard(d) : ""}
     ${act.length ? `<div class="actions main-actions">${act.join("")}</div>` : ""}<div class="hint center" id="f-top" role="status"></div>
     ${d ? fixCard(d) : ""}
     ${facts ? `<div class="card list">${facts}</div>` : ""}
@@ -1698,11 +1701,12 @@ function readView(t, d) {
     </div>`;
 }
 function newCard(d) {
-  const o = byMac()[d.maybe_same];
-  return `<div class="card ask"><b>Do you know this device?</b>
-    <div class="hint">It first joined ${esc(when(d.first_seen))}.${d.vendor ? ` Made by ${esc(d.vendor)}.` : d.random_mac ? " It hides its maker, as most phones do." : ""} If it isn't yours, block it in your router's app and change the Wi-Fi password.</div>
-    ${o ? `<div class="same">It is probably <b>${esc(o.name)}</b>, last seen ${esc(ago(o.last_seen))}, with a new private address.</div>` : ""}
-    <div class="actions">${o ? `<button class="btn primary" id="f-same">Yes, it's ${esc(trunc(o.name, 20))}</button><button class="btn" id="f-know">Another one of ours</button>` : '<button class="btn primary" id="f-know">Yes, I know it</button>'}</div></div>`;
+  const old = maybeSame(d);
+  return `<div class="card ask"><b>${d.approved ? "Did you already have this device?" : "Do you know this device?"}</b>
+    <div class="hint"${d.approved ? " hidden" : ""}>It first joined ${esc(when(d.first_seen))}.${d.vendor ? ` Made by ${esc(d.vendor)}.` : d.random_mac ? " It hides its maker, as most phones do." : ""} If it isn't yours, block it in your router's app and change the Wi-Fi password.</div>
+    ${old.map((o) => `<div class="same">It could be <b>${esc(o.name)}</b>, last seen ${esc(ago(o.last_seen))}, with a new address.
+      <button class="btn small" data-same="${o.mac}">Yes, same device</button></div>`).join("")}
+    <div class="actions">${old.length ? '<button class="btn" id="f-know">Another one of ours</button>' : '<button class="btn primary" id="f-know">Yes, I know it</button>'}</div></div>`;
 }
 function netDetails(d) {
   const sig = d.signals || {}, md = sig.mdns || {}, sd = sig.ssdp || {}, auto = d.auto || {};
@@ -1763,7 +1767,7 @@ function bindRead(t, d) {
   if ($("#f-know")) $("#f-know").onclick = async (e) => {
     e.currentTarget.disabled = true;
     try {
-      const nd = await api(`/api/device/${d.mac}`, { approved: true });
+      const nd = await api(`/api/device/${d.mac}`, { approved: true, other: true });
       await loadState(true);
       if (S.sel !== d.mac) return;
       S.full = nd;
@@ -1797,7 +1801,7 @@ function bindRead(t, d) {
       if (next) openSheet(next); else if (S.sel === d.mac) { S.full = nd; renderSheet(); }
     } catch (err) { say(err.message, true); }
   };
-  if ($("#f-same")) $("#f-same").onclick = () => act(`/api/device/${d.mac}/merge`, { into: d.maybe_same }, d.maybe_same);
+  $$("#sh-body [data-same]").forEach((b) => (b.onclick = () => act(`/api/device/${d.mac}/merge`, { into: b.dataset.same }, b.dataset.same)));
   if ($("#f-merge")) $("#f-merge").onclick = () => {
     const into = $("#f-into").value, o = byMac()[into];
     if (o && confirm(`Merge ${d.name} into ${o.name}? One entry stays, called ${o.name}.`)) act(`/api/device/${d.mac}/merge`, { into }, into);

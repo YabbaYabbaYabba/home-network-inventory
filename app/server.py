@@ -80,7 +80,7 @@ def inv(request: web.Request) -> Inventory:
 
 
 EVENT_PAGE = 150
-EDITABLE = ("label", "group", "notes", "approved", "owner", "room", "via", "retired", "watch", "url", "own")
+EDITABLE = ("label", "group", "notes", "approved", "owner", "room", "via", "retired", "watch", "url", "own", "other")
 PUBLIC_FIELDS = ("mac", "ip", "online", "first_seen", "last_seen", "vendor", "random_mac", "conn", "label",
                  "notes", "approved", "group_manual", "auto", "model", "name", "mesh_parent", "mesh_node",
                  "is_router", "is_self", "maybe_same", "owner", "room", "via", "retired", "active_mac",
